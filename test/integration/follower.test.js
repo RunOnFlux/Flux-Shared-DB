@@ -22,6 +22,7 @@ const constants = require('../../lib/mysqlConstants');
 const operatorAuth = require('../../lib/operatorAuth');
 const backendStream = require('../../lib/mysqlBackendStream');
 const Importer = require('../../lib/mysqlimport');
+const { getBackLog } = require('../../lib/fluxAPI');
 const mysqldump = require('../../lib/mysqldump');
 
 function load(relativePath, dependencies) {
@@ -107,6 +108,7 @@ async function nodeInstance(port, t) {
   });
   backlog.BLClient = backlogConn;
   backlog.UserDBClient = user;
+  const recoveryAPI = { getBackLog };
   const operator = load('ClusterOperator/Operator.js', {
     net,
     'socket.io-client': socketClient,
@@ -119,6 +121,7 @@ async function nodeInstance(port, t) {
     fs,
     'timers/promises': timer,
     '../lib/mysqlimport': Importer,
+    '../lib/fluxAPI': recoveryAPI,
     './config': config,
     '../lib/log': log,
     '../lib/ConnectionPool': pool,
@@ -128,7 +131,8 @@ async function nodeInstance(port, t) {
     }),
   });
   operator.status = 'OK';
-  // Discovery and initial snapshot sync are outside this protocol regression.
+  const { findMaster, syncLocalDB } = operator;
+  // The protocol checks start with healthy followers. Recovery enables discovery and sync below.
   operator.syncLocalDB = async () => {};
   operator.findMaster = async () => {};
   const emulator = load('lib/mysqlServer.js', {
@@ -164,6 +168,11 @@ async function nodeInstance(port, t) {
     messages,
     port: listener.address().port,
     allocatedConnections: () => poolConnections.length,
+    recoveryAPI,
+    enableRecovery() {
+      operator.findMaster = findMaster;
+      operator.syncLocalDB = syncLocalDB;
+    },
   };
 }
 
@@ -196,6 +205,13 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(operatorAuth.hasReplicationPeer(transport, authSettings), false);
   let sequence = 0;
   transport.on('connection', (socket) => {
+    socket.on('getBackLog', async (start, acknowledge) => {
+      const [records] = await master.user.connection.execute(
+        'SELECT seq, query, timestamp FROM flux_backlog.backlog WHERE seq >= ? ORDER BY seq LIMIT 400',
+        [start],
+      );
+      acknowledge({ status: 'OK', sequenceNumber: master.backlog.sequenceNumber, records });
+    });
     // Same ordering as server.js: master execution, echo, then acknowledgement.
     socket.on('writeQuery', async (sql, connId, callback) => {
       const result = await master.backlog.pushQuery(sql);
@@ -387,4 +403,47 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     const [inserted] = await node.user.connection.query('SELECT id FROM restore_case.trigger_items WHERE id=10');
     assert.equal(inserted.length, 1);
   }
+
+  // Seed the durable state left by a process that stopped mid-import.
+  const [recovering] = followers;
+  const [recoveringClient] = clients;
+  recovering.operator.closeMasterConnection();
+  const interruptedSnapshot = `B_${Date.now()}`;
+  const interruptedFile = path.join(__dirname, '../../dumps', `${interruptedSnapshot}.sql`);
+  fs.writeFileSync(interruptedFile, validDump, { flag: 'wx' });
+  t.after(() => fs.rmSync(interruptedFile, { force: true }));
+  const snapshotSequence = master.backlog.sequenceNumber;
+  recovering.backlog.readBeaconFile = async () => ({
+    backupFilename: interruptedSnapshot,
+    seqNo: snapshotSequence,
+    BackupFilesize: fs.statSync(interruptedFile).size,
+  });
+  recovering.recoveryAPI.getApplicationIP = async () => [{ ip: '127.0.0.1' }, { ip: '127.0.0.2' }];
+  recovering.recoveryAPI.getStatus = async (ip) => (ip === '127.0.0.1' ? {
+    status: 'OK',
+    masterIP: ip,
+    remoteIP: '127.0.0.2',
+    sequenceNumber: master.backlog.sequenceNumber,
+    firstSequenceNumber: await master.backlog.getFirstSequenceNumber(),
+  } : null);
+  recovering.enableRecovery();
+  await recovering.backlog.pushKey('snapshotImportFailure', JSON.stringify({
+    snapshot: interruptedSnapshot, code: 'IMPORT_IN_PROGRESS',
+  }), false, true);
+  await master.backlog.pushQuery('INSERT INTO trigger_items VALUES (19)');
+  assert.equal(await recovering.operator.findMaster(), '127.0.0.1');
+  assert.equal(recovering.operator.status, 'SYNC');
+  await assert.rejects(recoveringClient.query('SELECT 1'), { errno: 1047 });
+  const marker = await recovering.backlog.getKey('snapshotImportFailure', false, true);
+  assert.equal(JSON.parse(marker).code, 'IMPORT_RETRY_IN_PROGRESS');
+  recovering.operator.initMasterConnection();
+  for (let attempt = 0; attempt < 100 && recovering.operator.status === 'SYNC'; attempt += 1) {
+    await timer.setTimeout(20);
+  }
+  assert.equal(recovering.operator.status, 'OK', recovering.messages.slice(-12).join('\n'));
+  assert.equal(recovering.operator.IamMaster, false);
+  assert.equal(recovering.backlog.sequenceNumber, master.backlog.sequenceNumber);
+  assert.equal(await recovering.backlog.getKey('snapshotImportFailure', false, true), null);
+  const [rebuilt] = await recoveringClient.query('SELECT id FROM restore_case.trigger_items ORDER BY id');
+  assert.deepEqual(rebuilt.map(({ id }) => id), [5, 20]);
 });

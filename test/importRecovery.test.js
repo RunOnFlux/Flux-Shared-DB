@@ -151,7 +151,7 @@ test('failed snapshot cannot serve clients, elect a primary or be replayed indef
   assert.equal(operator.status, 'IMPORT_FAILED');
 });
 
-function snapshotFixture(failure = null) {
+function snapshotFixture(failure = null, overrides) {
   const calls = {
     imports: 0, clears: 0, shifts: [], resumed: 0, available: true,
   };
@@ -176,7 +176,7 @@ function snapshotFixture(failure = null) {
     async import() {
       calls.imports += 1;
       if (failure) throw failure;
-      operator.syncLocalDB = async () => { calls.resumed += 1; };
+      if (!overrides) operator.syncLocalDB = async () => { calls.resumed += 1; };
     }
   }
   operator = load('ClusterOperator/Operator.js', {
@@ -187,6 +187,7 @@ function snapshotFixture(failure = null) {
     '../lib/fluxAPI': { getStatus: async () => ({ firstSequenceNumber: 1 }) },
     '../lib/mysqlimport': SnapshotImporter,
     'timers/promises': { setTimeout: async () => {} },
+    ...overrides,
   });
   operator.masterWSConn = { connected: true };
   operator.snapshotRecoveryRequired = true;
@@ -313,6 +314,158 @@ test('a newer local snapshot recovers a restarted node without a master connecti
   assert.equal(marker, null);
   assert.equal(operator.importFailure, null);
   assert.equal(discoveries, 1);
+});
+
+function interruptedImportFixture({ failure = null, code = 'IMPORT_IN_PROGRESS', fileSize = 2000 } = {}) {
+  const snapshot = 'B_1796454954104';
+  const ip = '192.0.2.1';
+  const state = {
+    marker: JSON.stringify({ snapshot, code }),
+    fileSize,
+    events: [],
+    primary: {
+      status: 'OK', masterIP: ip, remoteIP: '192.0.2.2', sequenceNumber: 102, firstSequenceNumber: 101,
+    },
+    page: {
+      status: 'OK',
+      sequenceNumber: 102,
+      records: [101, 102].map((seq) => ({ seq, query: `INSERT ${seq}`, timestamp: seq })),
+    },
+  };
+  const flux = {
+    getApplicationIP: async () => [{ ip: `${ip}:16127` }, { ip: '192.0.2.2:16127' }],
+    getStatus: async (node) => (node === ip ? state.primary : state.other || null),
+    getBackLog: async (start) => {
+      state.events.push(`fetch ${start}`);
+      return state.page;
+    },
+  };
+  const { operator, backlog, calls } = snapshotFixture(failure, {
+    './config': { DBAppName: 'shared-db-test' },
+    '../lib/fluxAPI': flux,
+    fs: { existsSync: () => true, statSync: () => ({ size: state.fileSize }) },
+  });
+  backlog.readBeaconFile = async () => ({ backupFilename: snapshot, seqNo: 100, BackupFilesize: 2000 });
+  backlog.getKey = async () => state.marker;
+  backlog.pushKey = async (_key, value, _encrypted, required) => {
+    assert.equal(required, true);
+    state.events.push(value ? JSON.parse(value).code : 'clear');
+    state.marker = value;
+  };
+  backlog.resetForSnapshot = async () => {
+    state.events.push('reset');
+    calls.clears += 1;
+    backlog.sequenceNumber = 0;
+  };
+  backlog.shiftBacklogSeqNo = async (delta) => { backlog.sequenceNumber = 10 + delta; };
+  backlog.applySnapshotBacklogQuery = async (_query, seq) => {
+    assert.equal(operator.status, 'SYNC');
+    assert.equal(operator.getMaster(), null);
+    assert.equal(JSON.parse(state.marker).code, 'IMPORT_RETRY_IN_PROGRESS');
+    state.events.push(`apply ${seq}`);
+    backlog.sequenceNumber = seq;
+  };
+  operator.masterWSConn = null;
+  operator.snapshotRecoveryRequired = false;
+  return {
+    operator, backlog, calls, state, ip,
+  };
+}
+
+test('retries an interrupted snapshot once and keeps the replica fenced through backlog catch-up', async () => {
+  const {
+    operator, backlog, calls, state, ip,
+  } = interruptedImportFixture();
+  const masters = await Promise.all([operator.findMaster(), operator.findMaster()]);
+  assert.deepEqual(masters, [ip, ip]);
+  assert.equal(calls.imports, 1);
+  assert.equal(operator.IamMaster, false);
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(operator.getMaster(), null);
+  assert.equal(backlog.sequenceNumber, 100);
+  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset']);
+  operator.masterWSConn = { connected: true };
+  await operator.syncLocalDB();
+
+  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'fetch 101', 'apply 101', 'apply 102', 'clear']);
+  assert.equal(state.marker, null);
+  assert.equal(operator.status, 'OK');
+  assert.equal(operator.getMaster(), ip);
+  assert.equal(backlog.sequenceNumber, 102);
+});
+
+test('waits for a complete snapshot and an unambiguous primary that retains the required backlog', async () => {
+  const {
+    operator, calls, state, ip,
+  } = interruptedImportFixture({ fileSize: 1999 });
+  await operator.findMaster();
+  assert.equal(calls.clears, 0);
+  state.fileSize = 2000;
+  state.primary.firstSequenceNumber = 102;
+  await operator.findMaster();
+  assert.equal(calls.clears, 0);
+  state.primary.firstSequenceNumber = 101;
+  state.other = { ...state.primary, masterIP: '192.0.2.2', remoteIP: '192.0.2.3' };
+  await operator.findMaster();
+  assert.equal(calls.clears, 0);
+  assert.equal(operator.getMaster(), null);
+  state.other = null;
+  assert.equal(await operator.findMaster(), ip);
+  assert.equal(calls.clears, 1);
+});
+
+for (const code of ['ER_DUP_ENTRY', 'IMPORT_RETRY_IN_PROGRESS', 'REPLICATED_IMPORT_IN_PROGRESS']) {
+  test(`does not replay the same snapshot with marker ${code}`, async () => {
+    const { operator, calls, state } = interruptedImportFixture({ code });
+    assert.equal(await operator.findMaster(), null);
+    assert.equal(calls.clears, 0);
+    assert.equal(operator.status, 'IMPORT_FAILED');
+    assert.equal(JSON.parse(state.marker).code, code);
+  });
+}
+
+test('a SQL error on the retry persists the failure and leaves the replica fenced', async () => {
+  const { operator, calls, state } = interruptedImportFixture({ failure: { code: 'ER_PARSE_ERROR' } });
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(calls.imports, 1);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'ER_PARSE_ERROR']);
+});
+
+test('missing backlog records leave the recovered snapshot fenced', async () => {
+  const { operator, backlog, state } = interruptedImportFixture();
+  await operator.findMaster();
+  state.page.records.shift();
+  operator.masterWSConn = { connected: true, removeAllListeners() {}, disconnect() {} };
+  await operator.syncLocalDB();
+  assert.equal(backlog.sequenceNumber, 100);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.equal(operator.getMaster(), null);
+  assert.equal(JSON.parse(state.marker).code, 'IMPORT_FAILED');
+  assert.ok(!state.events.includes('clear'));
+});
+
+test('strict recovery replay advances only after both database writes are confirmed', async () => {
+  const { backlog } = backlogFixture([]);
+  backlog.sequenceNumber = 100;
+  const sqlError = new Error('User SQL failed');
+  backlog.UserDBClient.query = async () => [null, null, sqlError];
+  backlog.BLClient.execute = async () => assert.fail('Backlog saved before SQL succeeded');
+  await assert.rejects(backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0), sqlError);
+  assert.equal(backlog.sequenceNumber, 100);
+
+  backlog.UserDBClient.query = async () => [{ affectedRows: 1 }, null, null];
+  backlog.BLClient.execute = async () => undefined;
+  await assert.rejects(backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0), /backlog insert was not confirmed/);
+  assert.equal(backlog.sequenceNumber, 100);
+
+  backlog.BLClient.execute = async (_query, params) => {
+    assert.deepEqual([...params], [101, 'INSERT 101', 0]);
+    return { affectedRows: 1 };
+  };
+  await backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0);
+  assert.equal(backlog.sequenceNumber, 101);
 });
 
 async function restoreFixture(t, sql, persist = async () => {}) {
