@@ -376,18 +376,29 @@ test('retries an interrupted snapshot once and keeps the replica fenced through 
   const {
     operator, backlog, calls, state, ip,
   } = interruptedImportFixture();
+  const { primary } = state;
+  state.primary = null;
   const masters = await Promise.all([operator.findMaster(), operator.findMaster()]);
-  assert.deepEqual(masters, [ip, ip]);
+  assert.deepEqual(masters, [null, null]);
   assert.equal(calls.imports, 1);
   assert.equal(operator.IamMaster, false);
   assert.equal(operator.status, 'SYNC');
   assert.equal(operator.getMaster(), null);
   assert.equal(backlog.sequenceNumber, 100);
-  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset']);
-  operator.masterWSConn = { connected: true };
+  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'IMPORT_RETRY_AWAITING_PRIMARY']);
+  await operator.doHealthCheck();
+  assert.equal(calls.imports, 1);
+
+  state.primary = primary;
+  operator.initMasterConnection = () => { operator.masterWSConn = { connected: true }; };
+  await operator.doHealthCheck();
+  assert.equal(operator.masterNode, ip);
   await operator.syncLocalDB();
 
-  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'fetch 101', 'apply 101', 'apply 102', 'clear']);
+  assert.deepEqual(state.events, [
+    'IMPORT_RETRY_IN_PROGRESS', 'reset', 'IMPORT_RETRY_AWAITING_PRIMARY',
+    'fetch 101', 'IMPORT_RETRY_IN_PROGRESS', 'apply 101', 'apply 102', 'clear',
+  ]);
   assert.equal(state.marker, null);
   assert.equal(operator.status, 'OK');
   assert.equal(operator.getMaster(), ip);
@@ -402,16 +413,45 @@ test('waits for a complete snapshot and an unambiguous primary that retains the 
   assert.equal(calls.clears, 0);
   state.fileSize = 2000;
   state.primary.firstSequenceNumber = 102;
-  await operator.findMaster();
-  assert.equal(calls.clears, 0);
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(calls.clears, 1);
+  assert.equal(operator.status, 'SYNC');
   state.primary.firstSequenceNumber = 101;
   state.other = { ...state.primary, masterIP: '192.0.2.2', remoteIP: '192.0.2.3' };
-  await operator.findMaster();
-  assert.equal(calls.clears, 0);
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(calls.clears, 1);
   assert.equal(operator.getMaster(), null);
   state.other = null;
   assert.equal(await operator.findMaster(), ip);
   assert.equal(calls.clears, 1);
+});
+
+test('a restart while waiting for a primary does not repeat the completed local import', async () => {
+  const {
+    operator, backlog, calls, state, ip,
+  } = interruptedImportFixture({ code: 'IMPORT_RETRY_AWAITING_PRIMARY' });
+  state.marker = JSON.stringify({ ...JSON.parse(state.marker), sequenceNumber: 100 });
+  backlog.sequenceNumber = 100;
+  backlog.readBeaconFile = async () => null;
+
+  assert.equal(await operator.findMaster(), ip);
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(operator.getMaster(), null);
+  assert.equal(calls.imports, 0);
+  assert.deepEqual(state.events, []);
+});
+
+test('a pending local snapshot with a mismatched persisted sequence stays fenced', async () => {
+  const {
+    operator, backlog, calls, state,
+  } = interruptedImportFixture({ code: 'IMPORT_RETRY_AWAITING_PRIMARY' });
+  state.marker = JSON.stringify({ ...JSON.parse(state.marker), sequenceNumber: 100 });
+  backlog.sequenceNumber = 99;
+
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.equal(calls.imports, 0);
+  assert.deepEqual(state.events, []);
 });
 
 for (const code of ['ER_DUP_ENTRY', 'IMPORT_RETRY_IN_PROGRESS', 'REPLICATED_IMPORT_IN_PROGRESS']) {

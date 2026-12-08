@@ -27,6 +27,7 @@ const SqlImporter = require('../lib/mysqlimport');
 
 const IMPORT_IN_PROGRESS = 'IMPORT_IN_PROGRESS';
 const IMPORT_RETRY_IN_PROGRESS = 'IMPORT_RETRY_IN_PROGRESS';
+const IMPORT_RETRY_AWAITING_PRIMARY = 'IMPORT_RETRY_AWAITING_PRIMARY';
 const REPLICATED_IMPORT_IN_PROGRESS = 'REPLICATED_IMPORT_IN_PROGRESS';
 
 // Only RFC1918 IPv4 ranges qualify for automatic local-network access.
@@ -987,11 +988,16 @@ class Operator {
 
   static snapshotRetry = null;
 
-  static async markImport(snapshot, code) {
+  static async markImport(snapshot, code, sequenceNumber) {
     this.importFailure = { snapshot, code };
     this.snapshotRecoveryRequired = true;
     const importing = [IMPORT_IN_PROGRESS, IMPORT_RETRY_IN_PROGRESS, REPLICATED_IMPORT_IN_PROGRESS].includes(code);
-    this.status = importing ? 'IMPORTING' : 'IMPORT_FAILED';
+    if (code === IMPORT_RETRY_AWAITING_PRIMARY) {
+      this.importFailure.sequenceNumber = sequenceNumber;
+      this.status = 'SYNC';
+    } else {
+      this.status = importing ? 'IMPORTING' : 'IMPORT_FAILED';
+    }
     await BackLog.pushKey('snapshotImportFailure', JSON.stringify(this.importFailure), false, true);
   }
 
@@ -1103,6 +1109,8 @@ class Operator {
       if (replicate) await this.notifyRestore('complete', snapshot);
       if (retryInterrupted) {
         if (BackLog.sequenceNumber !== sequenceNumber) throw new Error('Retried snapshot did not reach its declared sequence');
+        // A restart while waiting can resume discovery without repeating the local import.
+        await this.markImport(snapshot, IMPORT_RETRY_AWAITING_PRIMARY, sequenceNumber);
       } else {
         await this.clearImportFailure();
       }
@@ -1397,18 +1405,8 @@ class Operator {
         await this.checkIfBeaconExists();
         if (this.snapshotRetry) {
           if (!this.masterWSConn && !this.syncing) {
-            const master = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
-            if (master && this.snapshotRetry && !this.masterWSConn && !this.syncing) {
-              if (master.ip === this.masterNode) {
-                this.snapshotRetry.latest = master.sequenceNumber;
-                this.initMasterConnection();
-              } else {
-                const { snapshot } = this.snapshotRetry;
-                this.snapshotRetry = null;
-                this.masterNode = null;
-                await this.failImport(snapshot, new Error('Master changed during snapshot recovery'));
-              }
-            }
+            const master = await this.discoverSnapshotRecoveryMaster();
+            if (master && !this.masterWSConn && !this.syncing) this.initMasterConnection();
           }
         } else if (!this.importFailure && !this.snapshotRecoveryRequired) {
           await this.findMaster();
@@ -1684,6 +1682,16 @@ class Operator {
       this.snapshotRecoveryRequired = true;
       this.status = 'IMPORT_FAILED';
     }
+    const pending = this.importFailure;
+    if (pending?.code === IMPORT_RETRY_AWAITING_PRIMARY
+        && Number.isSafeInteger(pending.sequenceNumber) && pending.sequenceNumber > 0
+        && pending.sequenceNumber === BackLog.sequenceNumber) {
+      this.masterNode = null;
+      this.IamMaster = false;
+      this.snapshotRetry = { snapshot: pending.snapshot, latest: pending.sequenceNumber };
+      this.status = 'SYNC';
+      return;
+    }
     if (!beacon) return;
     const sameSnapshot = beacon.backupFilename === this.importFailure?.snapshot;
     const retryInterrupted = sameSnapshot && this.importFailure.code === IMPORT_IN_PROGRESS;
@@ -1706,16 +1714,28 @@ class Operator {
         await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo });
         return;
       }
-      const master = await this.findSnapshotRecoveryMaster(beacon.seqNo);
-      if (!master) return;
       this.closeMasterConnection();
       this.masterNode = null;
       this.IamMaster = false;
       log.info(`Retrying interrupted snapshot ${beacon.backupFilename} from the beginning`);
       await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted: true });
-      this.masterNode = master.ip;
-      this.snapshotRetry = { snapshot: beacon.backupFilename, latest: master.sequenceNumber };
+      this.snapshotRetry = { snapshot: beacon.backupFilename, latest: beacon.seqNo };
     } catch (error) { log.error(error); }
+  }
+
+  static async discoverSnapshotRecoveryMaster() {
+    const retry = this.snapshotRetry;
+    const master = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
+    if (!master || this.snapshotRetry !== retry || this.masterWSConn || this.syncing) return null;
+    if (this.masterNode && master.ip !== this.masterNode) {
+      this.snapshotRetry = null;
+      this.masterNode = null;
+      await this.failImport(retry.snapshot, new Error('Master changed during snapshot recovery'));
+      return null;
+    }
+    this.masterNode = master.ip;
+    retry.latest = master.sequenceNumber;
+    return this.masterNode;
   }
 
   static async findSnapshotRecoveryMaster(sequenceNumber) {
@@ -1767,6 +1787,12 @@ class Operator {
           retry.latest = Math.max(retry.latest, page.sequenceNumber);
           for (const { seq, query, timestamp } of page.records) {
             if (seq !== BackLog.sequenceNumber + 1 || seq > page.sequenceNumber || retry.invalidated) throw new Error('Snapshot recovery backlog has a sequence gap');
+            if (this.importFailure?.code === IMPORT_RETRY_AWAITING_PRIMARY) {
+              // After applying backlog SQL, a restart cannot assume it still has only the snapshot.
+              await this.markImport(retry.snapshot, IMPORT_RETRY_IN_PROGRESS);
+              this.status = 'SYNC';
+              if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) throw new Error('Master connection changed during snapshot recovery');
+            }
             await BackLog.applySnapshotBacklogQuery(query, seq, timestamp);
           }
         }
@@ -1802,7 +1828,7 @@ class Operator {
       if (this.status === 'UNINSTALL') return null;
 
       await this.checkIfBeaconExists();
-      if (this.snapshotRetry) return this.masterNode;
+      if (this.snapshotRetry) return this.masterNode || await this.discoverSnapshotRecoveryMaster();
       if (this.importFailure || this.snapshotRecoveryRequired) return null;
 
       this.status = 'INIT';
