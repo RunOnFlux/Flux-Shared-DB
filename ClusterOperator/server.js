@@ -1306,7 +1306,7 @@ async function initServer() {
               callback({
                 status: Operator.status,
                 importFailure: Operator.importFailure,
-                sequenceNumber: BackLog.sequenceNumber,
+                sequenceNumber: Operator.snapshotRecoveryRequired || Operator.snapshotRetry ? 0 : BackLog.sequenceNumber,
                 firstSequenceNumber: await BackLog.getFirstSequenceNumber(),
                 operatorAuth: {
                   version: 1,

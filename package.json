@@ -5,7 +5,6 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@babel/eslint-parser": "^7.5.4",
     "@noble/curves": "^1.9.7",
     "axios": "^1.16.0",
     "bech32": "^2.0.0",
@@ -25,7 +24,7 @@
     "mysql": "^2.18.1",
     "mysql2": "3.24.6",
     "nano-ethereum-signer": "^0.1.2",
-    "node-forge": "^1.3.2",
+    "node-forge": "^1.4.4",
     "path": "^0.12.7",
     "qs": "^6.11.2",
     "sanitize-filename": "^1.6.3",
@@ -35,17 +34,24 @@
     "sql-query-identifier": "^3.0.0",
     "sqlstring": "^2.3.3",
     "timers": "^0.1.1",
-    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.4.0",
-    "ws": "^8.18.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
-    "eslint": "^8.14.0",
+    "@babel/eslint-parser": "^7.5.4",
+    "@eslint/eslintrc": "^3.3.7",
+    "eslint": "^9.39.5",
     "eslint-config-airbnb-base": "^15.0.0",
     "eslint-plugin-import": "^2.25.4",
     "mariadb": "^3.5.2",
     "power-assert": "^1.6.1"
   },
   "overrides": {
+    "engine.io-client": {
+      "ws": "$ws"
+    },
+    "eslint-config-airbnb-base": {
+      "eslint": "$eslint"
+    },
     "googleapis-common": {
       "gaxios": "^7.3.1"
     }

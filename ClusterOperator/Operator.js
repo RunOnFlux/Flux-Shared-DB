@@ -25,6 +25,10 @@ const operatorAuth = require('../lib/operatorAuth');
 const IdService = require('./IdService');
 const SqlImporter = require('../lib/mysqlimport');
 
+const IMPORT_IN_PROGRESS = 'IMPORT_IN_PROGRESS';
+const IMPORT_RETRY_IN_PROGRESS = 'IMPORT_RETRY_IN_PROGRESS';
+const REPLICATED_IMPORT_IN_PROGRESS = 'REPLICATED_IMPORT_IN_PROGRESS';
+
 // Only RFC1918 IPv4 ranges qualify for automatic local-network access.
 // Validate the full address before checking octets; textual prefixes also
 // match malformed addresses and public ranges such as 172.32.0.0/11.
@@ -195,6 +199,7 @@ class Operator {
         this.masterWSConn.on('connect_error', async (reason) => {
           log.info(`connection error: ${reason}`);
           this.closeMasterConnection();
+          if (this.snapshotRetry) return; // The health check reconnects without starting an election.
           // abort findmaster if compression or import is happening
           if (this.status !== 'COMPRESSING' && !BackLog.exitOnError) {
             await this.findMaster();
@@ -210,6 +215,7 @@ class Operator {
           }
           this.connectionDrops += 1;
           this.closeMasterConnection();
+          if (this.snapshotRetry) return;
           // abort findmaster if compression or import is happening
           if (this.status !== 'COMPRESSING' && !BackLog.exitOnError) {
             await this.findMaster();
@@ -217,6 +223,11 @@ class Operator {
           }
         });
         this.masterWSConn.on('restoreState', async (state, acknowledge) => {
+          if (this.snapshotRetry) {
+            this.snapshotRetry.invalidated = true;
+            acknowledge({ status: 'ERROR', error: 'Replica is still recovering a snapshot' });
+            return;
+          }
           try {
             await this.handleRestoreState(state);
             acknowledge({ status: 'OK' });
@@ -226,6 +237,12 @@ class Operator {
           }
         });
         this.masterWSConn.on('query', async (query, sequenceNumber, timestamp, connId) => {
+          if (this.snapshotRetry) {
+            if (Number.isSafeInteger(sequenceNumber)) {
+              this.snapshotRetry.latest = Math.max(this.snapshotRetry.latest, sequenceNumber);
+            }
+            return; // Catch-up reads these records from the master's durable backlog.
+          }
           if (this.restoringSnapshot) {
             await this.queueRestoreQuery(query, sequenceNumber, timestamp);
             return;
@@ -295,6 +312,10 @@ class Operator {
           if (op === 'add') { IdService.addNewSession(key, value); } else { IdService.removeSession(key); }
         });
         this.masterWSConn.on('rollBack', async (seqNo) => {
+          if (this.snapshotRetry) {
+            this.snapshotRetry.invalidated = true;
+            return;
+          }
           log.info(`rollback request from master, rewinding to ${seqNo}`);
           if (this.status === 'SYNC') {
             this.status = 'ROLLBACK';
@@ -962,10 +983,15 @@ class Operator {
 
   static restoreError = null;
 
+  static snapshotCheck = null;
+
+  static snapshotRetry = null;
+
   static async markImport(snapshot, code) {
     this.importFailure = { snapshot, code };
     this.snapshotRecoveryRequired = true;
-    this.status = code === 'IMPORT_IN_PROGRESS' ? 'IMPORTING' : 'IMPORT_FAILED';
+    const importing = [IMPORT_IN_PROGRESS, IMPORT_RETRY_IN_PROGRESS, REPLICATED_IMPORT_IN_PROGRESS].includes(code);
+    this.status = importing ? 'IMPORTING' : 'IMPORT_FAILED';
     await BackLog.pushKey('snapshotImportFailure', JSON.stringify(this.importFailure), false, true);
   }
 
@@ -1000,7 +1026,7 @@ class Operator {
       this.restoringSnapshot = snapshot;
       this.restoreError = null;
       this.restoreQueue = Promise.resolve();
-      await this.markImport(snapshot, 'IMPORT_IN_PROGRESS');
+      await this.markImport(snapshot, REPLICATED_IMPORT_IN_PROGRESS);
       return;
     }
     if (this.restoringSnapshot !== snapshot) throw new Error('Snapshot restore state does not match');
@@ -1039,11 +1065,13 @@ class Operator {
   }
 
   // All snapshot imports share one strict parser, durable fence and cleanup path.
-  static async restoreSnapshot(snapshot, { replicate = false, sequenceNumber } = {}) {
+  static async restoreSnapshot(snapshot, { replicate = false, sequenceNumber, retryInterrupted = false } = {}) {
     if (this.restoreInProgress) throw new Error('A snapshot restore is already running');
     this.restoreInProgress = true;
     try {
-      await this.markImport(snapshot, 'IMPORT_IN_PROGRESS');
+      // Persist the consumed retry before any SQL so another interruption cannot restart it again.
+      const importCode = retryInterrupted ? IMPORT_RETRY_IN_PROGRESS : (replicate ? REPLICATED_IMPORT_IN_PROGRESS : IMPORT_IN_PROGRESS);
+      await this.markImport(snapshot, importCode);
       if (replicate) {
         this.restoringSnapshot = snapshot;
         await this.notifyRestore('begin', snapshot);
@@ -1058,7 +1086,10 @@ class Operator {
       BackLog.exitOnError = false;
       const importer = new SqlImporter({
         requireResult: true,
-        callback: (sql) => (replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false)),
+        callback: (sql) => {
+          if (retryInterrupted) return BackLog.applySnapshotBacklogQuery(sql, BackLog.sequenceNumber + 1, Date.now());
+          return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
+        },
       });
       importer.onProgress(({ bytes_processed: processed, total_bytes: total }) => {
         BackLog.compressionTask = total ? Math.floor((processed / total) * 100) : 0;
@@ -1070,7 +1101,11 @@ class Operator {
         if (await BackLog.shiftBacklogSeqNo(sequenceNumber - latest) === false) throw new Error('Could not align snapshot sequence');
       }
       if (replicate) await this.notifyRestore('complete', snapshot);
-      await this.clearImportFailure();
+      if (retryInterrupted) {
+        if (BackLog.sequenceNumber !== sequenceNumber) throw new Error('Retried snapshot did not reach its declared sequence');
+      } else {
+        await this.clearImportFailure();
+      }
       this.status = replicate ? 'OK' : 'SYNC';
       BackLog.compressionTask = -1;
     } catch (error) {
@@ -1092,6 +1127,10 @@ class Operator {
   }
 
   static async syncLocalDB() {
+    if (this.snapshotRetry) {
+      await this.syncRetriedSnapshot();
+      return;
+    }
     if (this.importFailure) return;
     if (this.syncing) {
       log.info('syncLocalDB already in progress, skipping.', 'yellow');
@@ -1313,7 +1352,7 @@ class Operator {
           return fluxAPI.getStatus(ipObj.ip, config.containerApiPort)
             .then((status) => {
               log.info(`${ipObj.ip}'s response was: ${JSON.stringify(status)}`);
-              if (!status || status === 'null') {
+              if (!status || status === 'null' || status.importFailure) {
                 ipObj.active = false;
               } else {
                 activeNodes += 1;
@@ -1354,9 +1393,24 @@ class Operator {
   static async doHealthCheck() {
     try {
       if (this.restoreInProgress || this.restoringSnapshot) return;
-      if (this.importFailure || this.snapshotRecoveryRequired) {
+      if (this.importFailure || this.snapshotRecoveryRequired || this.snapshotRetry) {
         await this.checkIfBeaconExists();
-        if (!this.importFailure && !this.snapshotRecoveryRequired) {
+        if (this.snapshotRetry) {
+          if (!this.masterWSConn && !this.syncing) {
+            const master = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
+            if (master && this.snapshotRetry && !this.masterWSConn && !this.syncing) {
+              if (master.ip === this.masterNode) {
+                this.snapshotRetry.latest = master.sequenceNumber;
+                this.initMasterConnection();
+              } else {
+                const { snapshot } = this.snapshotRetry;
+                this.snapshotRetry = null;
+                this.masterNode = null;
+                await this.failImport(snapshot, new Error('Master changed during snapshot recovery'));
+              }
+            }
+          }
+        } else if (!this.importFailure && !this.snapshotRecoveryRequired) {
           await this.findMaster();
           this.initMasterConnection();
         }
@@ -1451,7 +1505,7 @@ class Operator {
             masterIP = this.masterNode;
           } else {
             const status = await fluxAPI.getStatus(ipList[i].ip, config.containerApiPort, 5000);
-            if (status !== null && status !== 'null') {
+            if (status && status !== 'null' && !status.importFailure) {
               nodeReachable = true;
               seqNo = status.sequenceNumber;
               masterIP = status.masterIP;
@@ -1599,7 +1653,17 @@ class Operator {
   }
 
   static async checkIfBeaconExists() {
-    if (this.restoreInProgress || this.restoringSnapshot) return;
+    if (this.snapshotCheck) return this.snapshotCheck;
+    if (this.restoreInProgress || this.restoringSnapshot || this.snapshotRetry) return undefined;
+    this.snapshotCheck = this.checkLocalSnapshot();
+    try {
+      return await this.snapshotCheck;
+    } finally {
+      this.snapshotCheck = null;
+    }
+  }
+
+  static async checkLocalSnapshot() {
     const beacon = await BackLog.readBeaconFile();
     let savedFailure;
     try {
@@ -1620,7 +1684,14 @@ class Operator {
       this.snapshotRecoveryRequired = true;
       this.status = 'IMPORT_FAILED';
     }
-    if (!beacon || (this.importFailure && beacon.backupFilename === this.importFailure.snapshot)) return;
+    if (!beacon) return;
+    const sameSnapshot = beacon.backupFilename === this.importFailure?.snapshot;
+    const retryInterrupted = sameSnapshot && this.importFailure.code === IMPORT_IN_PROGRESS;
+    if (sameSnapshot && !retryInterrupted) return;
+    // Only the published cluster dump has a beacon sequence for safe catch-up.
+    if (retryInterrupted && (!/^B_\d+$/.test(beacon.backupFilename)
+        || !Number.isSafeInteger(beacon.seqNo) || beacon.seqNo <= 0
+        || !Number.isSafeInteger(beacon.BackupFilesize) || beacon.BackupFilesize <= 0)) return;
     if (BackLog.sequenceNumber !== 0 && !this.snapshotRecoveryRequired) return;
     if (!this.snapshotRecoveryRequired && beacon.seqNo <= BackLog.sequenceNumber) return;
     const file = `./dumps/${beacon.backupFilename}.sql`;
@@ -1631,8 +1702,95 @@ class Operator {
       return;
     }
     try {
-      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo });
+      if (!retryInterrupted) {
+        await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo });
+        return;
+      }
+      const master = await this.findSnapshotRecoveryMaster(beacon.seqNo);
+      if (!master) return;
+      this.closeMasterConnection();
+      this.masterNode = null;
+      this.IamMaster = false;
+      log.info(`Retrying interrupted snapshot ${beacon.backupFilename} from the beginning`);
+      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted: true });
+      this.masterNode = master.ip;
+      this.snapshotRetry = { snapshot: beacon.backupFilename, latest: master.sequenceNumber };
     } catch (error) { log.error(error); }
+  }
+
+  static async findSnapshotRecoveryMaster(sequenceNumber) {
+    if (!config.DBAppName) return null;
+    const locations = await fluxAPI.getApplicationIP(config.DBAppName);
+    const ips = [...new Set(locations.map(({ ip }) => typeof ip === 'string' && ip.split(':')[0]).filter(net.isIPv4))];
+    const peers = await Promise.all(ips.map(async (ip) => ({
+      ip,
+      status: await fluxAPI.getStatus(ip, config.containerApiPort, 3000),
+    })));
+    const masters = peers.filter(({ ip, status }) => status?.status === 'OK' && status.masterIP === ip
+      && status.remoteIP !== ip && !status.importFailure);
+    if (masters.length !== 1) return null;
+    const [{ ip, status }] = masters;
+    if (!Operator.canReplaySnapshot(status, ip, sequenceNumber)) return null;
+    this.OpNodes = ips.map((nodeIP) => ({ ip: nodeIP }));
+    this.myIP = status.remoteIP;
+    return { ip, sequenceNumber: status.sequenceNumber };
+  }
+
+  static canReplaySnapshot(status, masterIP, sequenceNumber) {
+    return status?.status === 'OK' && status.masterIP === masterIP && !status.importFailure
+      && Number.isSafeInteger(status.sequenceNumber) && status.sequenceNumber >= sequenceNumber
+      && Number.isSafeInteger(status.firstSequenceNumber) && status.firstSequenceNumber >= 0
+      && status.firstSequenceNumber <= sequenceNumber + 1;
+  }
+
+  static async syncRetriedSnapshot() {
+    const conn = this.masterWSConn;
+    if (this.syncing || !conn?.connected) return;
+    this.syncing = true;
+    const retry = this.snapshotRetry;
+    const masterIP = this.masterNode;
+    const verifyMaster = async () => {
+      const status = await fluxAPI.getStatus(masterIP, config.containerApiPort, 3000);
+      if (!Operator.canReplaySnapshot(status, masterIP, BackLog.sequenceNumber)) throw new Error('Master cannot continue snapshot recovery');
+      retry.latest = Math.max(retry.latest, status.sequenceNumber);
+    };
+    try {
+      await verifyMaster();
+      let recoveryRecorded = false;
+      do {
+        if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) throw new Error('Master connection changed during snapshot recovery');
+        if (BackLog.sequenceNumber < retry.latest) {
+          const page = await fluxAPI.getBackLog(BackLog.sequenceNumber + 1, conn);
+          if (page?.status !== 'OK' || !Array.isArray(page.records) || !page.records.length || !Number.isSafeInteger(page.sequenceNumber)) {
+            throw new Error('Master did not supply the required snapshot backlog');
+          }
+          retry.latest = Math.max(retry.latest, page.sequenceNumber);
+          for (const { seq, query, timestamp } of page.records) {
+            if (seq !== BackLog.sequenceNumber + 1 || seq > page.sequenceNumber || retry.invalidated) throw new Error('Snapshot recovery backlog has a sequence gap');
+            await BackLog.applySnapshotBacklogQuery(query, seq, timestamp);
+          }
+        }
+        if (!recoveryRecorded && BackLog.sequenceNumber >= retry.latest) {
+          await verifyMaster();
+          if (BackLog.sequenceNumber >= retry.latest && this.masterWSConn === conn && conn.connected && !retry.invalidated) {
+            // A live write can arrive while the marker is being cleared. Keep draining before serving.
+            await this.clearImportFailure();
+            recoveryRecorded = true;
+          }
+        }
+      } while (!recoveryRecorded || BackLog.sequenceNumber < retry.latest);
+      if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) throw new Error('Master connection changed during snapshot recovery');
+      this.status = 'OK';
+      log.info(`Recovered interrupted snapshot ${retry.snapshot} at sequence ${BackLog.sequenceNumber}`);
+    } catch (error) {
+      this.closeMasterConnection();
+      this.masterNode = null;
+      await this.failImport(retry.snapshot, error).catch((persistError) => log.error(persistError));
+      log.error(error);
+    } finally {
+      this.snapshotRetry = null;
+      this.syncing = false;
+    }
   }
 
   /**
@@ -1644,6 +1802,7 @@ class Operator {
       if (this.status === 'UNINSTALL') return null;
 
       await this.checkIfBeaconExists();
+      if (this.snapshotRetry) return this.masterNode;
       if (this.importFailure || this.snapshotRecoveryRequired) return null;
 
       this.status = 'INIT';
@@ -1759,6 +1918,7 @@ class Operator {
   * [getMaster]
   */
   static getMaster() {
+    if (this.importFailure || this.snapshotRecoveryRequired || this.snapshotRetry) return null;
     if (this.masterNode === null) {
       if (this.masterCandidates.length) {
         return this.masterCandidates[0];
