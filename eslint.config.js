@@ -1,5 +1,10 @@
-module.exports = {
-  root: true,
+/* eslint-disable import/no-extraneous-dependencies */
+const { FlatCompat } = require('@eslint/eslintrc');
+
+const compat = new FlatCompat({ baseDirectory: __dirname });
+
+module.exports = compat.config({
+  reportUnusedDisableDirectives: false,
   env: {
     commonjs: true,
     node: true,
@@ -17,6 +22,12 @@ module.exports = {
       },
     ],
     'no-console': 'off',
+    'no-unused-vars': ['error', {
+      vars: 'all',
+      args: 'after-used',
+      ignoreRestSiblings: true,
+      caughtErrors: 'none',
+    }],
     'default-param-last': 'off',
     'import/extensions': [
       'error',
@@ -35,6 +46,4 @@ module.exports = {
       experimentalObjectRestSpread: true,
     },
   },
-  overrides: [],
-
-};
+});
