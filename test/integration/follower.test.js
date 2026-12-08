@@ -419,7 +419,8 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     BackupFilesize: fs.statSync(interruptedFile).size,
   });
   recovering.recoveryAPI.getApplicationIP = async () => [{ ip: '127.0.0.1' }, { ip: '127.0.0.2' }];
-  recovering.recoveryAPI.getStatus = async (ip) => (ip === '127.0.0.1' ? {
+  let primaryAvailable = false;
+  recovering.recoveryAPI.getStatus = async (ip) => (primaryAvailable && ip === '127.0.0.1' ? {
     status: 'OK',
     masterIP: ip,
     remoteIP: '127.0.0.2',
@@ -431,12 +432,16 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     snapshot: interruptedSnapshot, code: 'IMPORT_IN_PROGRESS',
   }), false, true);
   await master.backlog.pushQuery('INSERT INTO trigger_items VALUES (19)');
-  assert.equal(await recovering.operator.findMaster(), '127.0.0.1');
+  assert.equal(await recovering.operator.findMaster(), null);
   assert.equal(recovering.operator.status, 'SYNC');
+  assert.equal(recovering.backlog.sequenceNumber, snapshotSequence);
   await assert.rejects(recoveringClient.query('SELECT 1'), { errno: 1047 });
   const marker = await recovering.backlog.getKey('snapshotImportFailure', false, true);
-  assert.equal(JSON.parse(marker).code, 'IMPORT_RETRY_IN_PROGRESS');
-  recovering.operator.initMasterConnection();
+  assert.deepEqual(JSON.parse(marker), {
+    snapshot: interruptedSnapshot, code: 'IMPORT_RETRY_AWAITING_PRIMARY', sequenceNumber: snapshotSequence,
+  });
+  primaryAvailable = true;
+  await recovering.operator.doHealthCheck();
   for (let attempt = 0; attempt < 100 && recovering.operator.status === 'SYNC'; attempt += 1) {
     await timer.setTimeout(20);
   }
