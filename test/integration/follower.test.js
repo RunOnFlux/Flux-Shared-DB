@@ -442,9 +442,12 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(recovering.backlog.sequenceNumber, snapshotSequence);
   await assert.rejects(recoveringClient.query('SELECT 1'), { errno: 1047 });
   const marker = await recovering.backlog.getKey('snapshotImportFailure', false, true);
-  assert.deepEqual(JSON.parse(marker), {
+  const { recovery, ...checkpointMarker } = JSON.parse(marker);
+  assert.deepEqual(checkpointMarker, {
     snapshot: interruptedSnapshot, code: 'IMPORT_RETRY_AWAITING_PRIMARY', sequenceNumber: snapshotSequence,
   });
+  assert.equal(recovery.sequenceNumber, snapshotSequence);
+  assert.equal(recovery.attempt, 1);
   assert.equal(await recovering.backlog.getTotalLogsCount(), 0);
   assert.equal(await recovering.backlog.getFirstSequenceNumber(), snapshotSequence + 1);
   assert.equal(await recovering.backlog.rebuildDatabase(snapshotSequence), false);
@@ -547,7 +550,10 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   fresh.operator.closeMasterConnection();
   fresh.enableRecovery();
   fresh.backlog.readBeaconFile = async () => beacon;
-  fresh.backlog.sequenceNumber = 0;
+  // A prior version stopped at a failed statement and left an older failure marker.
+  await fresh.backlog.pushKey('snapshotImportFailure', JSON.stringify({
+    snapshot: beacon.backupFilename, code: 'ER_NO_SUCH_TABLE',
+  }), false, true);
   fresh.recoveryAPI.getApplicationIP = async () => [{ ip: formerIP }, { ip: recoveringIP }];
   fresh.recoveryAPI.getStatus = async (ip) => (primaryAvailable && ip === formerIP ? {
     ...master.operator.peerElectionState(),
