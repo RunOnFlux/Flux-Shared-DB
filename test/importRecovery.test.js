@@ -509,16 +509,19 @@ test('missing backlog records leave the recovered snapshot fenced', async () => 
   assert.ok(!state.events.includes('clear'));
 });
 
-test('strict recovery replay advances only after both database writes are confirmed', async () => {
+test('snapshot replay records statement errors but stops on connection and backlog errors', async () => {
   const { backlog } = backlogFixture([]);
   backlog.sequenceNumber = 100;
-  const sqlError = new Error('User SQL failed');
-  backlog.UserDBClient.query = async () => [null, null, sqlError];
-  backlog.BLClient.execute = async () => assert.fail('Backlog saved before SQL succeeded');
-  await assert.rejects(backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0), sqlError);
+  const connectionError = Object.assign(new Error('Connection lost'), { code: 'PROTOCOL_CONNECTION_LOST' });
+  backlog.UserDBClient.query = async () => [null, null, connectionError];
+  backlog.BLClient.execute = async () => assert.fail('Backlog saved after the connection failed');
+  await assert.rejects(backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0), connectionError);
   assert.equal(backlog.sequenceNumber, 100);
 
-  backlog.UserDBClient.query = async () => [{ affectedRows: 1 }, null, null];
+  const sqlError = Object.assign(new Error('Table does not exist'), {
+    code: 'ER_NO_SUCH_TABLE', errno: 1146, sqlState: '42S02',
+  });
+  backlog.UserDBClient.query = async () => [null, null, sqlError];
   backlog.BLClient.execute = async () => undefined;
   await assert.rejects(backlog.applySnapshotBacklogQuery('INSERT 101', 101, 0), /backlog insert was not confirmed/);
   assert.equal(backlog.sequenceNumber, 100);

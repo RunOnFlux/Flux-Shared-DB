@@ -416,11 +416,18 @@ class BackLog {
     log.info('backlog data removed successfully.');
   }
 
-  // During recovery, expose a sequence only after SQL and the backlog insert both succeed.
   static async applySnapshotBacklogQuery(query, sequence, timestamp) {
     const [rows, , error] = await this.UserDBClient.query(query, true) || [];
-    if (error) throw error;
-    if (rows == null) throw new Error('Snapshot recovery query was not confirmed');
+    if (error) {
+      // As in normal sync, the backlog includes statements that returned SQL errors.
+      const statementError = Number.isInteger(error.errno) && typeof error.sqlState === 'string'
+        && !error.sqlState.startsWith('08') && !error.fatal
+        && !['ER_SERVER_SHUTDOWN', 'ER_CONNECTION_KILLED'].includes(error.code);
+      if (!statementError) throw error;
+      log.error(`Snapshot recovery SQL error at sequence ${sequence}: ${error.code || error.errno}`);
+    } else if (rows == null) {
+      throw new Error('Snapshot recovery query was not confirmed');
+    }
     const result = await this.BLClient.execute(
       `INSERT INTO ${config.dbBacklogCollection} (seq, query, timestamp) VALUES (?,?,?)`,
       [sequence, query, timestamp],
