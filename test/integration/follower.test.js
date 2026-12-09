@@ -561,17 +561,29 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(fresh.backlog.sequenceNumber, snapshotSequence);
   assert.equal(await fresh.backlog.getTotalLogsCount(), 0);
   assert.equal(fresh.operator.status, 'SYNC');
-  const [failedWrite] = await master.backlog.pushQuery('INSERT INTO missing_restore_table VALUES(1)');
+  const failedQuery = 'INSERT INTO missing_restore_table VALUES(1)';
+  const [failedWrite, failedSequence] = await master.backlog.pushQuery(failedQuery);
   assert.equal(failedWrite[2].code, 'ER_NO_SUCH_TABLE');
+  const nextQuery = 'UPDATE restore_case.trigger_items SET id = 21 WHERE id = 20';
+  const [nextWrite, nextSequence] = await master.backlog.pushQuery(nextQuery);
+  assert.equal(nextWrite.affectedRows, 1);
+  assert.equal(nextSequence, failedSequence + 1);
   primaryAvailable = true;
   await fresh.operator.doHealthCheck();
   for (let attempt = 0; attempt < 100 && ['SYNC', 'IMPORTING'].includes(fresh.operator.status); attempt += 1) {
     await timer.setTimeout(20);
   }
-  assert.equal(fresh.operator.status, 'IMPORT_FAILED');
-  assert.equal(fresh.operator.getMaster(), null);
-  assert.equal(fresh.backlog.sequenceNumber, snapshotSequence + 1);
-  assert.equal(JSON.parse(await fresh.backlog.getKey('snapshotImportFailure', false, true)).code, 'ER_NO_SUCH_TABLE');
+  assert.equal(fresh.operator.status, 'OK', fresh.messages.slice(-12).join('\n'));
+  assert.equal(fresh.operator.getMaster(), formerIP);
+  assert.equal(fresh.backlog.sequenceNumber, nextSequence);
+  assert.equal(await fresh.backlog.getKey('snapshotImportFailure', false, true), null);
+  assert.ok(fresh.messages.some((message) => message.includes(`Snapshot recovery SQL error at sequence ${failedSequence}: ER_NO_SUCH_TABLE`)));
+  assert.deepEqual(
+    (await fresh.backlog.getLogs(failedSequence, 10)).map(({ seq, query }) => [seq, query]),
+    [[failedSequence, failedQuery], [nextSequence, nextQuery]],
+  );
+  const [caughtUp] = await fresh.user.connection.query('SELECT id FROM restore_case.trigger_items ORDER BY id');
+  assert.deepEqual(caughtUp.map(({ id }) => id), [5, 21]);
 
   // A dump SQL failure stops before recording a checkpoint, even after earlier statements succeeded.
   fs.appendFileSync(interruptedFile, '\nINSERT INTO missing_restore_table VALUES(1);\n');
