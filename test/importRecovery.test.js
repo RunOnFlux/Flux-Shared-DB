@@ -158,7 +158,7 @@ function snapshotFixture(failure = null, overrides) {
   const backlog = {
     pushKey: async () => {},
     sequenceNumber: 500,
-    readBeaconFile: async () => ({ backupFilename: 'snapshot', seqNo: 100, BackupFilesize: 2000 }),
+    readBeaconFile: async () => ({ backupFilename: 'B_1', seqNo: 100, BackupFilesize: 2000 }),
     resetForSnapshot: async () => { calls.clears += 1; },
     getKey: async () => null,
     clearBuffer: async () => {},
@@ -298,17 +298,21 @@ test('marker read failure keeps startup fenced and does not recurse in master di
 
 test('a newer local snapshot recovers a restarted node without a master connection', async () => {
   const { operator, backlog, calls } = snapshotFixture();
-  let marker = JSON.stringify({ snapshot: 'bad', code: 'ER_DUP_ENTRY' });
+  let marker = JSON.stringify({
+    snapshot: 'B_1',
+    code: 'ER_DUP_ENTRY',
+    recovery: { sequenceNumber: 100, attempt: 1, retryAt: Date.now() + 120000 },
+  });
   backlog.getKey = async () => marker;
   backlog.pushKey = async (_key, value) => { marker = value; };
-  let beacon = { backupFilename: 'bad', seqNo: 100, BackupFilesize: 2000 };
+  let beacon = { backupFilename: 'B_1', seqNo: 100, BackupFilesize: 2000 };
   backlog.readBeaconFile = async () => beacon;
   operator.masterWSConn = null;
   operator.snapshotRecoveryRequired = false;
   await operator.findMaster();
   assert.equal(operator.status, 'IMPORT_FAILED');
   assert.equal(calls.imports, 0);
-  beacon = { ...beacon, backupFilename: 'fixed' };
+  beacon = { ...beacon, backupFilename: 'B_2', seqNo: 101 };
   await operator.doHealthCheck();
   assert.equal(calls.imports, 1);
   assert.equal(JSON.parse(marker).code, 'IMPORT_RETRY_AWAITING_PRIMARY');
@@ -371,7 +375,7 @@ function interruptedImportFixture({ failure = null, code = 'IMPORT_IN_PROGRESS',
   };
 }
 
-test('retries an interrupted snapshot once and keeps the replica fenced through backlog catch-up', async () => {
+test('retries an interrupted snapshot and keeps the replica fenced through backlog catch-up', async () => {
   const {
     operator, backlog, calls, state, ip,
   } = interruptedImportFixture();
@@ -425,12 +429,44 @@ test('waits for a complete snapshot and an unambiguous primary that retains the 
   assert.equal(calls.clears, 1);
 });
 
+test('a newer beacon replaces a completed snapshot whose required backlog was pruned', async () => {
+  const {
+    operator, backlog, calls, state,
+  } = interruptedImportFixture();
+  state.primary.firstSequenceNumber = 102;
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(backlog.sequenceNumber, 100);
+
+  backlog.readBeaconFile = async () => ({ backupFilename: 'B_1796454954105', seqNo: 101, BackupFilesize: 2000 });
+  state.fileSize = 1999;
+  await operator.doHealthCheck();
+  assert.equal(calls.imports, 1);
+  assert.equal(backlog.sequenceNumber, 100);
+  state.fileSize = 2000;
+  await operator.doHealthCheck();
+  assert.equal(calls.imports, 2);
+  assert.equal(backlog.snapshotCheckpoint, 101);
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(operator.getMaster(), null);
+});
+
+test('a verified snapshot can follow a replacement primary before applying backlog SQL', async () => {
+  const { operator, state, ip } = interruptedImportFixture();
+  assert.equal(await operator.findMaster(), ip);
+  state.other = { ...state.primary, masterIP: '192.0.2.2', remoteIP: '192.0.2.1' };
+  state.primary = null;
+  assert.equal(await operator.discoverSnapshotRecoveryMaster(), '192.0.2.2');
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(operator.getMaster(), null);
+});
+
 test('a restart while waiting for a primary does not repeat the completed local import', async () => {
   const {
     operator, backlog, calls, state, ip,
   } = interruptedImportFixture({ code: 'IMPORT_RETRY_AWAITING_PRIMARY' });
   state.marker = JSON.stringify({ ...JSON.parse(state.marker), sequenceNumber: 100 });
   backlog.sequenceNumber = 100;
+  backlog.snapshotCheckpoint = 100;
   backlog.readBeaconFile = async () => null;
 
   assert.equal(await operator.findMaster(), ip);
@@ -464,36 +500,57 @@ test('a verified snapshot can become primary after a second eligible peer respon
   assert.equal(backlog.sequenceNumber, 100);
 });
 
-test('a pending local snapshot with a mismatched persisted sequence stays fenced', async () => {
+test('a mismatched persisted checkpoint triggers a clean rebuild', async () => {
   const {
     operator, backlog, calls, state,
   } = interruptedImportFixture({ code: 'IMPORT_RETRY_AWAITING_PRIMARY' });
   state.marker = JSON.stringify({ ...JSON.parse(state.marker), sequenceNumber: 100 });
   backlog.sequenceNumber = 99;
+  state.primary = null;
 
   assert.equal(await operator.findMaster(), null);
-  assert.equal(operator.status, 'IMPORT_FAILED');
-  assert.equal(calls.imports, 0);
-  assert.deepEqual(state.events, []);
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(calls.imports, 1);
+  assert.equal(backlog.snapshotCheckpoint, 100);
+  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'IMPORT_RETRY_AWAITING_PRIMARY']);
 });
 
-for (const code of ['ER_DUP_ENTRY', 'IMPORT_RETRY_IN_PROGRESS', 'REPLICATED_IMPORT_IN_PROGRESS']) {
-  test(`does not replay the same snapshot with marker ${code}`, async () => {
-    const { operator, calls, state } = interruptedImportFixture({ code });
-    assert.equal(await operator.findMaster(), null);
-    assert.equal(calls.clears, 0);
-    assert.equal(operator.status, 'IMPORT_FAILED');
-    assert.equal(JSON.parse(state.marker).code, code);
+for (const code of ['ER_NO_SUCH_TABLE', 'IMPORT_RETRY_IN_PROGRESS', 'REPLICATED_IMPORT_IN_PROGRESS']) {
+  test(`rebuilds from a complete beacon after a saved ${code} failure`, async () => {
+    const {
+      operator, backlog, calls, state,
+    } = interruptedImportFixture({ code });
+    state.primary = null;
+    await operator.findMaster();
+    assert.equal(calls.clears, 1);
+    assert.equal(operator.status, 'SYNC');
+    assert.equal(backlog.sequenceNumber, 100);
+    assert.equal(JSON.parse(state.marker).code, 'IMPORT_RETRY_AWAITING_PRIMARY');
+    assert.equal(operator.getMaster(), null);
   });
 }
 
-test('a SQL error on the retry persists the failure and leaves the replica fenced', async () => {
+test('repeated SQL errors keep the replica fenced and persist a retry delay across restarts', async () => {
   const { operator, calls, state } = interruptedImportFixture({ failure: { code: 'ER_PARSE_ERROR' } });
   assert.equal(await operator.findMaster(), null);
+  const firstFailure = JSON.parse(state.marker);
+  assert.equal(firstFailure.code, 'ER_PARSE_ERROR');
+  assert.equal(firstFailure.recovery.attempt, 1);
+  assert.ok(firstFailure.recovery.retryAt > Date.now());
+
+  operator.importFailure = null;
+  operator.snapshotRecoveryRequired = false;
   assert.equal(await operator.findMaster(), null);
   assert.equal(calls.imports, 1);
+
+  firstFailure.recovery.retryAt = Date.now() - 1;
+  state.marker = JSON.stringify(firstFailure);
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(calls.imports, 2);
   assert.equal(operator.status, 'IMPORT_FAILED');
-  assert.deepEqual(state.events, ['IMPORT_RETRY_IN_PROGRESS', 'reset', 'ER_PARSE_ERROR']);
+  const secondFailure = JSON.parse(state.marker);
+  assert.equal(secondFailure.recovery.attempt, 2);
+  assert.ok(secondFailure.recovery.retryAt > Date.now() + 120000);
 });
 
 test('missing backlog records leave the recovered snapshot fenced', async () => {

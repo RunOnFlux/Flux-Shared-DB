@@ -29,6 +29,13 @@ const IMPORT_IN_PROGRESS = 'IMPORT_IN_PROGRESS';
 const IMPORT_RETRY_IN_PROGRESS = 'IMPORT_RETRY_IN_PROGRESS';
 const IMPORT_RETRY_AWAITING_PRIMARY = 'IMPORT_RETRY_AWAITING_PRIMARY';
 const REPLICATED_IMPORT_IN_PROGRESS = 'REPLICATED_IMPORT_IN_PROGRESS';
+const SNAPSHOT_RETRY_DELAY = 2 * 60 * 1000;
+const MAX_SNAPSHOT_RETRY_DELAY = 30 * 60 * 1000;
+const BEACON_SNAPSHOT_NAME = /^B_\d+$/;
+
+function nextSnapshotRetry(attempt) {
+  return Date.now() + Math.min(SNAPSHOT_RETRY_DELAY * 2 ** (attempt - 1), MAX_SNAPSHOT_RETRY_DELAY);
+}
 
 // Only RFC1918 IPv4 ranges qualify for automatic local-network access.
 // Validate the full address before checking octets; textual prefixes also
@@ -992,8 +999,10 @@ class Operator {
 
   static snapshotRetry = null;
 
-  static async markImport(snapshot, code, sequenceNumber) {
+  static async markImport(snapshot, code, sequenceNumber, recovery = this.importFailure?.snapshot === snapshot
+    ? this.importFailure.recovery : undefined) {
     this.importFailure = { snapshot, code };
+    if (recovery) this.importFailure.recovery = recovery;
     this.snapshotRecoveryRequired = true;
     const importing = [IMPORT_IN_PROGRESS, IMPORT_RETRY_IN_PROGRESS, REPLICATED_IMPORT_IN_PROGRESS].includes(code);
     if (code === IMPORT_RETRY_AWAITING_PRIMARY) {
@@ -1009,6 +1018,8 @@ class Operator {
     this.status = 'IMPORT_FAILED';
     this.syncing = false;
     BackLog.compressionTask = -2;
+    const recovery = this.importFailure?.snapshot === snapshot && this.importFailure.recovery;
+    if (recovery) recovery.retryAt = nextSnapshotRetry(recovery.attempt);
     await this.markImport(snapshot, error.code || 'IMPORT_FAILED');
     log.error(`Snapshot import failed: ${snapshot} (${this.importFailure.code})`);
   }
@@ -1081,9 +1092,12 @@ class Operator {
     if (fromBeacon && (replicate || !Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0)) throw new Error('Invalid snapshot sequence');
     this.restoreInProgress = true;
     try {
-      // Persist the consumed retry before any SQL so another interruption cannot restart it again.
+      // A restart during the import must honor the retry delay before rebuilding again.
       const importCode = retryInterrupted ? IMPORT_RETRY_IN_PROGRESS : (replicate ? REPLICATED_IMPORT_IN_PROGRESS : IMPORT_IN_PROGRESS);
-      await this.markImport(snapshot, importCode);
+      const previousAttempt = this.importFailure?.snapshot === snapshot ? this.importFailure.recovery?.attempt : 0;
+      const attempt = Number.isSafeInteger(previousAttempt) && previousAttempt > 0 ? Math.min(previousAttempt + 1, 5) : 1;
+      const recovery = fromBeacon ? { sequenceNumber, attempt, retryAt: nextSnapshotRetry(attempt) } : null;
+      await this.markImport(snapshot, importCode, undefined, recovery);
       if (replicate) {
         this.restoringSnapshot = snapshot;
         await this.notifyRestore('begin', snapshot);
@@ -1667,10 +1681,10 @@ class Operator {
     }
   }
 
-  static async checkIfBeaconExists() {
+  static async checkIfBeaconExists(newerThan = 0) {
     if (this.snapshotCheck) return this.snapshotCheck;
-    if (this.restoreInProgress || this.restoringSnapshot || this.snapshotRetry) return undefined;
-    this.snapshotCheck = this.checkLocalSnapshot();
+    if (this.restoreInProgress || this.restoringSnapshot || (this.snapshotRetry && !newerThan)) return undefined;
+    this.snapshotCheck = this.checkLocalSnapshot(newerThan);
     try {
       return await this.snapshotCheck;
     } finally {
@@ -1678,8 +1692,13 @@ class Operator {
     }
   }
 
-  static async checkLocalSnapshot() {
+  static async checkLocalSnapshot(newerThan = 0) {
     const beacon = await BackLog.readBeaconFile();
+    // Only a published snapshot with a usable checkpoint can restart recovery.
+    const validBeacon = beacon && typeof beacon.backupFilename === 'string' && BEACON_SNAPSHOT_NAME.test(beacon.backupFilename)
+      && Number.isSafeInteger(beacon.seqNo) && beacon.seqNo > newerThan
+      && Number.isSafeInteger(beacon.BackupFilesize) && beacon.BackupFilesize > 0;
+    if (newerThan && (!validBeacon || beacon.backupFilename === this.snapshotRetry?.snapshot)) return;
     let savedFailure;
     try {
       savedFailure = await BackLog.getKey('snapshotImportFailure', false, true);
@@ -1700,8 +1719,9 @@ class Operator {
       this.status = 'IMPORT_FAILED';
     }
     const pending = this.importFailure;
-    if (pending?.code === IMPORT_RETRY_AWAITING_PRIMARY
+    if (!newerThan && pending?.code === IMPORT_RETRY_AWAITING_PRIMARY
         && Number.isSafeInteger(pending.sequenceNumber) && pending.sequenceNumber > 0
+        && pending.sequenceNumber === BackLog.snapshotCheckpoint
         && pending.sequenceNumber === BackLog.sequenceNumber) {
       this.masterNode = null;
       this.IamMaster = false;
@@ -1709,14 +1729,11 @@ class Operator {
       this.status = 'SYNC';
       return;
     }
-    if (!beacon) return;
-    const sameSnapshot = beacon.backupFilename === this.importFailure?.snapshot;
-    const retryInterrupted = sameSnapshot && this.importFailure.code === IMPORT_IN_PROGRESS;
-    if (sameSnapshot && !retryInterrupted) return;
-    // Only the published cluster dump has a beacon sequence for safe catch-up.
-    if (retryInterrupted && (!/^B_\d+$/.test(beacon.backupFilename)
-        || !Number.isSafeInteger(beacon.seqNo) || beacon.seqNo <= 0
-        || !Number.isSafeInteger(beacon.BackupFilesize) || beacon.BackupFilesize <= 0)) return;
+    if (!validBeacon) return;
+    const sameSnapshot = beacon.backupFilename === pending?.snapshot;
+    const previousSequence = pending?.recovery?.sequenceNumber ?? pending?.sequenceNumber ?? BackLog.snapshotCheckpoint;
+    if (beacon.seqNo < previousSequence) return;
+    if (sameSnapshot && pending.recovery?.retryAt > Date.now()) return;
     if (BackLog.sequenceNumber !== 0 && !this.snapshotRecoveryRequired) return;
     if (!this.snapshotRecoveryRequired && beacon.seqNo <= BackLog.sequenceNumber) return;
     const file = `./dumps/${beacon.backupFilename}.sql`;
@@ -1730,20 +1747,22 @@ class Operator {
       this.closeMasterConnection();
       this.masterNode = null;
       this.IamMaster = false;
-      if (retryInterrupted) log.info(`Retrying interrupted snapshot ${beacon.backupFilename} from the beginning`);
-      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted });
+      this.snapshotRetry = null;
+      if (sameSnapshot) log.info(`Retrying snapshot ${beacon.backupFilename} from the beginning after ${pending.code}`);
+      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted: sameSnapshot });
     } catch (error) { log.error(error); }
   }
 
   static async discoverSnapshotRecoveryMaster() {
     const retry = this.snapshotRetry;
-    const { master, primaryReported } = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
+    const { master, primaryReported, backlogPruned } = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
     if (this.snapshotRetry !== retry || this.masterWSConn || this.syncing) return null;
     if (!master) {
-      if (!primaryReported && !this.masterNode && this.hasCompletedSnapshot()) return this.findMaster(true, true);
+      if (backlogPruned) await this.checkIfBeaconExists(BackLog.sequenceNumber);
+      if (!primaryReported && this.hasCompletedSnapshot()) return this.findMaster(true, true);
       return null;
     }
-    if (this.masterNode && master.ip !== this.masterNode) {
+    if (this.masterNode && master.ip !== this.masterNode && !this.hasCompletedSnapshot()) {
       this.snapshotRetry = null;
       this.masterNode = null;
       await this.failImport(retry.snapshot, new Error('Master changed during snapshot recovery'));
@@ -1768,7 +1787,12 @@ class Operator {
       && status.remoteIP !== ip && !status.importFailure);
     if (masters.length !== 1) return { primaryReported: masters.length > 0 };
     const [{ ip, status }] = masters;
-    if (!Operator.canReplaySnapshot(status, ip, sequenceNumber)) return { primaryReported: true };
+    if (!Operator.canReplaySnapshot(status, ip, sequenceNumber)) {
+      return {
+        primaryReported: true,
+        backlogPruned: Number.isSafeInteger(status.firstSequenceNumber) && status.firstSequenceNumber > sequenceNumber + 1,
+      };
+    }
     this.myIP = status.remoteIP;
     return { master: { ip, sequenceNumber: status.sequenceNumber } };
   }
