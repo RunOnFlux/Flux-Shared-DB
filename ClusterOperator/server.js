@@ -1306,8 +1306,7 @@ async function initServer() {
             try {
               callback({
                 status: Operator.status,
-                importFailure: Operator.importFailure,
-                sequenceNumber: Operator.snapshotRecoveryRequired || Operator.snapshotRetry ? 0 : BackLog.sequenceNumber,
+                ...Operator.peerElectionState(),
                 firstSequenceNumber: await BackLog.getFirstSequenceNumber(),
                 operatorAuth: {
                   version: 1,
@@ -1322,7 +1321,7 @@ async function initServer() {
           });
           socket.on('getMaster', (callback) => { // No need for async if just returning value
             log.info(`getMaster from Operator ${ip}`);
-            try { callback({ status: 'success', message: Operator.getMaster() }); } catch (e) { log.error('Error in getMaster callback:', e); }
+            try { callback({ status: 'success', message: Operator.getMaster(true) }); } catch (e) { log.error('Error in getMaster callback:', e); }
           });
           socket.on('getMyIp', (callback) => {
             log.info(`getMyIp from Operator ${ip}`);

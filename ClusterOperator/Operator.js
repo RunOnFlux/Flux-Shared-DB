@@ -1292,7 +1292,7 @@ class Operator {
   /**
   * [updateAppInfo]
   */
-  static async updateAppInfo() {
+  static async updateAppInfo(waitForPeers = true) {
     try {
       if (this.nodeInstances === 0) {
         const Specifications = await fluxAPI.getApplicationSpecs(config.DBAppName);
@@ -1315,6 +1315,7 @@ class Operator {
         }, 2 * 60 * 1000);
       }
       let ipList = this.appLocations;
+      if (!waitForPeers && ipList.length < this.nodeInstances / 2) return false;
       const prevMaster = await BackLog.getKey('masterIP', false);
       const myip = await BackLog.getKey('myIP', false);
       if (prevMaster) {
@@ -1368,7 +1369,10 @@ class Operator {
           return fluxAPI.getStatus(ipObj.ip, config.containerApiPort)
             .then((status) => {
               log.info(`${ipObj.ip}'s response was: ${JSON.stringify(status)}`);
-              if (!status || status === 'null' || status.importFailure) {
+              const invalidElectionPeer = !waitForPeers && status && (status.remoteIP === ipObj.ip
+                || !Number.isSafeInteger(status.sequenceNumber) || status.sequenceNumber < 0
+                || !ipList.some(({ ip }) => ip === status.remoteIP));
+              if (!status || status === 'null' || status.importFailure || invalidElectionPeer) {
                 ipObj.active = false;
               } else {
                 activeNodes += 1;
@@ -1387,20 +1391,25 @@ class Operator {
       // Wait for all calls to complete
       const results = await Promise.all(statusPromises);
       log.info(`results: ${JSON.stringify(results)}`);
-      // Process results after all calls finish
-      const activeNodePer = 100 * (activeNodes / ipList.length);
+      // If a primary appeared during the election probes, let recovery verify and follow it.
+      if (!waitForPeers && results.some(({ status }) => status?.status === 'OK' && status.masterIP && !status.importFailure)) return false;
+      const participantCount = waitForPeers ? ipList.length : Math.max(ipList.length, this.nodeInstances);
+      const activeNodePer = 100 * (activeNodes / participantCount);
       log.info(`${activeNodePer} percent of nodes are active`);
-      if (this.myIP !== null && activeNodePer >= 50) {
+      if (this.myIP !== null && activeNodePer >= 50 && (waitForPeers || activeNodes > 1)) {
         log.info(`My ip is ${this.myIP}`);
         BackLog.pushKey('myIP', this.myIP, false);
-      } else {
+        return true;
+      }
+      if (waitForPeers) {
         log.info('Not enough active nodes, retriying again...');
         await timer.setTimeout(15000);
-        await this.updateAppInfo();
+        return await this.updateAppInfo();
       }
     } catch (err) {
       log.error(err);
     }
+    return false;
   }
 
   /**
@@ -1414,7 +1423,7 @@ class Operator {
         if (this.snapshotRetry) {
           if (!this.masterWSConn && !this.syncing) {
             const master = await this.discoverSnapshotRecoveryMaster();
-            if (master && !this.masterWSConn && !this.syncing) this.initMasterConnection();
+            if (master && !this.IamMaster && !this.masterWSConn && !this.syncing) this.initMasterConnection();
           }
         } else if (!this.importFailure && !this.snapshotRecoveryRequired) {
           await this.findMaster();
@@ -1728,8 +1737,12 @@ class Operator {
 
   static async discoverSnapshotRecoveryMaster() {
     const retry = this.snapshotRetry;
-    const master = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
-    if (!master || this.snapshotRetry !== retry || this.masterWSConn || this.syncing) return null;
+    const { master, primaryReported } = await this.findSnapshotRecoveryMaster(BackLog.sequenceNumber);
+    if (this.snapshotRetry !== retry || this.masterWSConn || this.syncing) return null;
+    if (!master) {
+      if (!primaryReported && !this.masterNode && this.hasCompletedSnapshot()) return this.findMaster(true, true);
+      return null;
+    }
     if (this.masterNode && master.ip !== this.masterNode) {
       this.snapshotRetry = null;
       this.masterNode = null;
@@ -1742,21 +1755,22 @@ class Operator {
   }
 
   static async findSnapshotRecoveryMaster(sequenceNumber) {
-    if (!config.DBAppName) return null;
+    if (!config.DBAppName) return {};
     const locations = await fluxAPI.getApplicationIP(config.DBAppName);
     const ips = [...new Set(locations.map(({ ip }) => typeof ip === 'string' && ip.split(':')[0]).filter(net.isIPv4))];
+    // The existing primary candidate must also be able to authenticate to this replica.
+    this.OpNodes = ips.map((ip) => ({ ip }));
     const peers = await Promise.all(ips.map(async (ip) => ({
       ip,
       status: await fluxAPI.getStatus(ip, config.containerApiPort, 3000),
     })));
     const masters = peers.filter(({ ip, status }) => status?.status === 'OK' && status.masterIP === ip
       && status.remoteIP !== ip && !status.importFailure);
-    if (masters.length !== 1) return null;
+    if (masters.length !== 1) return { primaryReported: masters.length > 0 };
     const [{ ip, status }] = masters;
-    if (!Operator.canReplaySnapshot(status, ip, sequenceNumber)) return null;
-    this.OpNodes = ips.map((nodeIP) => ({ ip: nodeIP }));
+    if (!Operator.canReplaySnapshot(status, ip, sequenceNumber)) return { primaryReported: true };
     this.myIP = status.remoteIP;
-    return { ip, sequenceNumber: status.sequenceNumber };
+    return { master: { ip, sequenceNumber: status.sequenceNumber } };
   }
 
   static canReplaySnapshot(status, masterIP, sequenceNumber) {
@@ -1826,22 +1840,27 @@ class Operator {
   /**
   * [findMaster]
   */
-  static async findMaster(resetMasterCandidates = true) {
+  static async findMaster(resetMasterCandidates = true, snapshotElection = false) {
     try {
       if (this.restoreInProgress || this.restoringSnapshot) return null;
       if (this.status === 'UNINSTALL') return null;
 
-      await this.checkIfBeaconExists();
-      if (this.snapshotRetry) return this.masterNode || await this.discoverSnapshotRecoveryMaster();
-      if (this.importFailure || this.snapshotRecoveryRequired) return null;
+      if (snapshotElection) {
+        if (!this.hasCompletedSnapshot()) return null;
+      } else {
+        await this.checkIfBeaconExists();
+        if (this.snapshotRetry) return this.masterNode || await this.discoverSnapshotRecoveryMaster();
+        if (this.importFailure || this.snapshotRecoveryRequired) return null;
+        this.status = 'INIT';
+      }
 
-      this.status = 'INIT';
       this.masterNode = null;
       this.IamMaster = false;
       // get dbappspecs
       if (config.DBAppName) {
         if (resetMasterCandidates) this.masterCandidates = [];
-        await this.updateAppInfo();
+        const enoughPeers = await this.updateAppInfo(!snapshotElection);
+        if (snapshotElection && (!enoughPeers || !this.hasCompletedSnapshot())) return null;
         // find master candidate
         for (let i = 0; i < this.OpNodes.length; i += 1) {
           if (this.OpNodes[i].ip === this.myIP) {
@@ -1879,6 +1898,8 @@ class Operator {
         log.info(`working cluster ip's: ${JSON.stringify(this.OpNodes)}`);
         log.info(`masterCandidates: ${JSON.stringify(this.masterCandidates)}`);
         await timer.setTimeout(500);
+        // A recovering follower waits for the selected peer to finish election before requesting SQL.
+        if (snapshotElection && this.masterCandidates[0] !== this.myIP) return null;
         // if first candidate is me i'm the master
         if (this.masterCandidates[0] === this.myIP) {
           let MasterIP = this.myIP;
@@ -1888,10 +1909,17 @@ class Operator {
             MasterIP = await fluxAPI.getMaster(this.masterCandidates[1], config.containerApiPort);
           }
           if (MasterIP === this.myIP) {
+            if (snapshotElection) {
+              if (!this.hasCompletedSnapshot()) return null;
+              await this.clearImportFailure();
+              this.snapshotRetry = null;
+            }
             this.IamMaster = true;
             this.masterNode = this.myIP;
             this.status = 'OK';
             log.info('Status OK', 'green');
+          } else if (snapshotElection) {
+            return null;
           } else if (MasterIP === null || MasterIP === 'null') {
             log.info('retrying FindMaster...');
             return this.findMaster(false);
@@ -1944,11 +1972,28 @@ class Operator {
     return null;
   }
 
+  static hasCompletedSnapshot() {
+    return !this.restoreInProgress && this.importFailure?.code === IMPORT_RETRY_AWAITING_PRIMARY
+      && Number.isSafeInteger(BackLog.snapshotCheckpoint) && BackLog.snapshotCheckpoint > 0
+      && this.importFailure.sequenceNumber === BackLog.snapshotCheckpoint
+      && BackLog.sequenceNumber === BackLog.snapshotCheckpoint;
+  }
+
+  static peerElectionState() {
+    if (this.hasCompletedSnapshot()) return { importFailure: null, sequenceNumber: BackLog.sequenceNumber };
+    return {
+      importFailure: this.importFailure,
+      sequenceNumber: this.snapshotRecoveryRequired || this.snapshotRetry ? 0 : BackLog.sequenceNumber,
+    };
+  }
+
   /**
   * [getMaster]
   */
-  static getMaster() {
-    if (this.importFailure || this.snapshotRecoveryRequired || this.snapshotRetry) return null;
+  static getMaster(includeElectionCandidate = false) {
+    if (this.importFailure || this.snapshotRecoveryRequired || this.snapshotRetry) {
+      return includeElectionCandidate && this.hasCompletedSnapshot() ? this.masterCandidates[0] || null : null;
+    }
     if (this.masterNode === null) {
       if (this.masterCandidates.length) {
         return this.masterCandidates[0];
