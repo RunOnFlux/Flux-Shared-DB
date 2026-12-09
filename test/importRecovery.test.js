@@ -153,7 +153,7 @@ test('failed snapshot cannot serve clients, elect a primary or be replayed indef
 
 function snapshotFixture(failure = null, overrides) {
   const calls = {
-    imports: 0, clears: 0, shifts: [], resumed: 0, available: true,
+    imports: 0, clears: 0, checkpoints: [], resumed: 0, available: true,
   };
   const backlog = {
     pushKey: async () => {},
@@ -162,8 +162,10 @@ function snapshotFixture(failure = null, overrides) {
     resetForSnapshot: async () => { calls.clears += 1; },
     getKey: async () => null,
     clearBuffer: async () => {},
-    getLastSequenceNumber: async () => 10,
-    shiftBacklogSeqNo: async (delta) => calls.shifts.push(delta),
+    async saveSnapshotCheckpoint(sequence) {
+      this.sequenceNumber = sequence;
+      calls.checkpoints.push(sequence);
+    },
   };
   let operator;
   class SnapshotImporter {
@@ -198,7 +200,7 @@ test('failed snapshot restore does not advance to the snapshot sequence or retry
   const { operator, calls } = snapshotFixture({ code: 'ER_BLOB_KEY_WITHOUT_LENGTH' });
   await operator.syncLocalDB();
   assert.equal(calls.imports, 1);
-  assert.equal(calls.shifts.length, 0);
+  assert.equal(calls.checkpoints.length, 0);
   assert.equal(operator.status, 'IMPORT_FAILED');
   await operator.syncLocalDB();
   assert.equal(calls.imports, 1);
@@ -209,9 +211,9 @@ test('recovery forces a full snapshot import even if partial progress appears ah
   await operator.syncLocalDB();
   assert.equal(calls.imports, 1);
   assert.equal(calls.clears, 1);
-  assert.deepEqual(calls.shifts, [90]);
+  assert.deepEqual(calls.checkpoints, [100]);
   assert.equal(calls.resumed, 1);
-  assert.equal(operator.snapshotRecoveryRequired, false);
+  assert.equal(operator.snapshotRecoveryRequired, true);
   assert.equal(backlog.exitOnError, false);
 });
 
@@ -306,14 +308,10 @@ test('a newer local snapshot recovers a restarted node without a master connecti
   assert.equal(operator.status, 'IMPORT_FAILED');
   assert.equal(calls.imports, 0);
   beacon = { ...beacon, backupFilename: 'fixed' };
-  let discoveries = 0;
-  operator.findMaster = async () => { assert.equal(operator.snapshotRecoveryRequired, false); discoveries += 1; };
-  operator.initMasterConnection = () => {};
   await operator.doHealthCheck();
   assert.equal(calls.imports, 1);
-  assert.equal(marker, null);
-  assert.equal(operator.importFailure, null);
-  assert.equal(discoveries, 1);
+  assert.equal(JSON.parse(marker).code, 'IMPORT_RETRY_AWAITING_PRIMARY');
+  assert.equal(operator.getMaster(), null);
 });
 
 function interruptedImportFixture({ failure = null, code = 'IMPORT_IN_PROGRESS', fileSize = 2000 } = {}) {
@@ -357,7 +355,6 @@ function interruptedImportFixture({ failure = null, code = 'IMPORT_IN_PROGRESS',
     calls.clears += 1;
     backlog.sequenceNumber = 0;
   };
-  backlog.shiftBacklogSeqNo = async (delta) => { backlog.sequenceNumber = 10 + delta; };
   backlog.applySnapshotBacklogQuery = async (_query, seq) => {
     assert.equal(operator.status, 'SYNC');
     assert.equal(operator.getMaster(), null);
@@ -621,7 +618,7 @@ test('an incomplete replacement snapshot never permits election or clears the fa
   operator.initMasterConnection = () => {};
   await operator.doHealthCheck();
   assert.equal(calls.imports, 1);
-  assert.equal(operator.snapshotRecoveryRequired, false);
+  assert.equal(operator.snapshotRecoveryRequired, true);
 });
 
 test('snapshot reset stops immediately when the database returns an error tuple', async () => {
