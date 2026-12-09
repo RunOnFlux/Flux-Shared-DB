@@ -401,6 +401,7 @@ for (const [label, dbPass] of [['configured', settings.dbPass], ['legacy default
       init: async () => {},
       findMaster: async () => {},
       getMaster: () => '127.0.0.1',
+      peerElectionState: () => ({ importFailure: null, sequenceNumber: 0 }),
       setServerSocket: (ioServer) => { server = ioServer; },
     };
     const init = load('ClusterOperator/server.js', {

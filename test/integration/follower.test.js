@@ -37,6 +37,7 @@ function load(relativePath, dependencies) {
     process,
     console,
     performance,
+    setTimeout: (...args) => setTimeout(...args).unref(),
   }, { filename });
   return module.exports;
 }
@@ -430,13 +431,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   recovering.recoveryAPI.getApplicationIP = async () => [{ ip: '127.0.0.1' }, { ip: '127.0.0.2' }];
   let primaryAvailable = false;
   let firstAvailable;
-  recovering.recoveryAPI.getStatus = async (ip) => (primaryAvailable && ip === '127.0.0.1' ? {
-    status: 'OK',
-    masterIP: ip,
-    remoteIP: '127.0.0.2',
-    sequenceNumber: master.backlog.sequenceNumber,
-    firstSequenceNumber: firstAvailable ?? await master.backlog.getFirstSequenceNumber(),
-  } : null);
+  recovering.recoveryAPI.getStatus = async () => null;
   recovering.enableRecovery();
   await recovering.backlog.pushKey('snapshotImportFailure', JSON.stringify({
     snapshot: interruptedSnapshot, code: 'IMPORT_IN_PROGRESS',
@@ -466,14 +461,74 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(await recovering.operator.findMaster(), null);
   await assert.rejects(recoveringClient.query('SELECT 1'), { errno: 1047 });
 
-  primaryAvailable = true;
+  // Two operators must elect from three advertised locations. Neither starts as primary.
+  const formerIP = '127.0.0.1';
+  const recoveringIP = '127.0.0.2';
+  const locations = [formerIP, recoveringIP, '127.0.0.3'];
+  const recoveringTransport = new SocketServer(0, { transports: ['websocket'] });
+  await once(recoveringTransport.httpServer, 'listening');
+  t.after(() => new Promise((resolve) => { recoveringTransport.close(resolve); }));
+  operatorAuth.install(recoveringTransport, () => recovering.operator.OpNodes.some(({ ip }) => ip === formerIP), authSettings);
+  function serveDiscovery(server, node, callerIP) {
+    server.on('connection', (socket) => {
+      socket.on('getStatus', async (acknowledge) => acknowledge({
+        ...node.operator.peerElectionState(),
+        status: node.operator.status,
+        masterIP: node.operator.getMaster(),
+        remoteIP: callerIP,
+        firstSequenceNumber: (node === master ? firstAvailable : undefined) ?? await node.backlog.getFirstSequenceNumber(),
+      }));
+      socket.on('getMaster', (acknowledge) => acknowledge(node.operator.getMaster(true)));
+    });
+  }
+  serveDiscovery(transport, master, recoveringIP);
+  serveDiscovery(recoveringTransport, recovering, formerIP);
+  const discoveryPorts = new Map([
+    [formerIP, transport.httpServer.address().port],
+    [recoveringIP, recoveringTransport.httpServer.address().port],
+  ]);
+  function configureElection({ recoveryAPI }, ownIP) {
+    const request = async (ip, event) => {
+      if (ip === ownIP || !discoveryPorts.has(ip)) return null;
+      const client = socketClient.io(`http://${ip}:${discoveryPorts.get(ip)}`, {
+        ...operatorAuth.clientOptions(() => client.io.engine.id, authSettings),
+        transports: ['websocket'],
+        reconnection: false,
+      });
+      try {
+        return await client.timeout(2000).emitWithAck(event);
+      } catch (_) {
+        return null;
+      } finally {
+        client.disconnect();
+      }
+    };
+    Object.assign(recoveryAPI, {
+      getApplicationSpecs: async () => ({ instances: locations.length }),
+      getApplicationIP: async () => locations.map((ip) => ({ ip })),
+      getStatus: (ip) => request(ip, 'getStatus'),
+      getMaster: (ip) => request(ip, 'getMaster'),
+    });
+  }
+  configureElection(master, formerIP);
+  configureElection(recovering, recoveringIP);
+  master.enableRecovery();
+  master.operator.status = 'INIT';
+  master.operator.IamMaster = false;
+  master.operator.masterNode = null;
+  await recovering.operator.doHealthCheck();
+  assert.equal(recovering.operator.getMaster(), null);
+  assert.equal(recovering.operator.status, 'SYNC');
+  assert.equal(await master.operator.findMaster(), formerIP);
+  assert.equal(master.operator.IamMaster, true);
+
   firstAvailable = snapshotSequence + 2;
   await recovering.operator.doHealthCheck();
   assert.equal(recovering.operator.masterWSConn, null);
   assert.equal(recovering.operator.status, 'SYNC');
   firstAvailable = undefined;
   await recovering.operator.doHealthCheck();
-  for (let attempt = 0; attempt < 100 && recovering.operator.status === 'SYNC'; attempt += 1) {
+  for (let attempt = 0; attempt < 100 && ['SYNC', 'IMPORTING'].includes(recovering.operator.status); attempt += 1) {
     await timer.setTimeout(20);
   }
   assert.equal(recovering.operator.status, 'OK', recovering.messages.slice(-12).join('\n'));
@@ -493,7 +548,14 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   fresh.enableRecovery();
   fresh.backlog.readBeaconFile = async () => beacon;
   fresh.backlog.sequenceNumber = 0;
-  Object.assign(fresh.recoveryAPI, recovering.recoveryAPI);
+  fresh.recoveryAPI.getApplicationIP = async () => [{ ip: formerIP }, { ip: recoveringIP }];
+  fresh.recoveryAPI.getStatus = async (ip) => (primaryAvailable && ip === formerIP ? {
+    ...master.operator.peerElectionState(),
+    status: master.operator.status,
+    masterIP: master.operator.getMaster(),
+    remoteIP: recoveringIP,
+    firstSequenceNumber: await master.backlog.getFirstSequenceNumber(),
+  } : null);
   primaryAvailable = false;
   assert.equal(await fresh.operator.findMaster(), null);
   assert.equal(fresh.backlog.sequenceNumber, snapshotSequence);
@@ -503,7 +565,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(failedWrite[2].code, 'ER_NO_SUCH_TABLE');
   primaryAvailable = true;
   await fresh.operator.doHealthCheck();
-  for (let attempt = 0; attempt < 100 && fresh.operator.status === 'SYNC'; attempt += 1) {
+  for (let attempt = 0; attempt < 100 && ['SYNC', 'IMPORTING'].includes(fresh.operator.status); attempt += 1) {
     await timer.setTimeout(20);
   }
   assert.equal(fresh.operator.status, 'IMPORT_FAILED');

@@ -163,6 +163,7 @@ function snapshotFixture(failure = null, overrides) {
     getKey: async () => null,
     clearBuffer: async () => {},
     async saveSnapshotCheckpoint(sequence) {
+      this.snapshotCheckpoint = sequence;
       this.sequenceNumber = sequence;
       calls.checkpoints.push(sequence);
     },
@@ -344,8 +345,9 @@ function interruptedImportFixture({ failure = null, code = 'IMPORT_IN_PROGRESS',
     fs: { existsSync: () => true, statSync: () => ({ size: state.fileSize }) },
   });
   backlog.readBeaconFile = async () => ({ backupFilename: snapshot, seqNo: 100, BackupFilesize: 2000 });
-  backlog.getKey = async () => state.marker;
-  backlog.pushKey = async (_key, value, _encrypted, required) => {
+  backlog.getKey = async (key) => (key === 'snapshotImportFailure' ? state.marker : null);
+  backlog.pushKey = async (key, value, _encrypted, required) => {
+    if (key !== 'snapshotImportFailure') return;
     assert.equal(required, true);
     state.events.push(value ? JSON.parse(value).code : 'clear');
     state.marker = value;
@@ -436,6 +438,30 @@ test('a restart while waiting for a primary does not repeat the completed local 
   assert.equal(operator.getMaster(), null);
   assert.equal(calls.imports, 0);
   assert.deepEqual(state.events, []);
+});
+
+test('a verified snapshot can become primary after a second eligible peer responds', async () => {
+  const { operator, backlog, state } = interruptedImportFixture({ code: 'IMPORT_RETRY_AWAITING_PRIMARY' });
+  const ownIP = '192.0.2.2';
+  state.marker = JSON.stringify({ ...JSON.parse(state.marker), sequenceNumber: 100 });
+  backlog.sequenceNumber = 100;
+  backlog.snapshotCheckpoint = 100;
+  operator.nodeInstances = 3;
+  operator.appLocations = ['192.0.2.1', ownIP, '192.0.2.3'].map((ip) => ({ ip }));
+  state.primary = null;
+
+  assert.equal(await operator.findMaster(), null);
+  assert.equal(operator.IamMaster, false);
+  assert.equal(operator.status, 'SYNC');
+  assert.equal(operator.getMaster(), null);
+  state.primary = {
+    status: 'INIT', masterIP: null, remoteIP: ownIP, sequenceNumber: 90,
+  };
+  assert.equal(await operator.findMaster(), ownIP);
+  assert.equal(operator.IamMaster, true);
+  assert.equal(operator.status, 'OK');
+  assert.equal(state.marker, null);
+  assert.equal(backlog.sequenceNumber, 100);
 });
 
 test('a pending local snapshot with a mismatched persisted sequence stays fenced', async () => {
