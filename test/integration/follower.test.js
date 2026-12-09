@@ -24,6 +24,7 @@ const backendStream = require('../../lib/mysqlBackendStream');
 const Importer = require('../../lib/mysqlimport');
 const { getBackLog } = require('../../lib/fluxAPI');
 const mysqldump = require('../../lib/mysqldump');
+const utill = require('../../lib/utill');
 
 function load(relativePath, dependencies) {
   const filename = path.join(__dirname, '../..', relativePath);
@@ -79,7 +80,7 @@ async function nodeInstance(port, t) {
   });
   const user = await connection();
   await user.connection.query('CREATE DATABASE IF NOT EXISTS flux_backlog');
-  await user.connection.query('CREATE TABLE IF NOT EXISTS flux_backlog.backlog (seq BIGINT PRIMARY KEY, query LONGTEXT, timestamp BIGINT)');
+  await user.connection.query('CREATE TABLE IF NOT EXISTS flux_backlog.backlog (seq BIGINT UNSIGNED PRIMARY KEY, query LONGTEXT, timestamp BIGINT)');
   await user.connection.query('TRUNCATE TABLE flux_backlog.backlog');
   await user.connection.query('CREATE TABLE IF NOT EXISTS flux_backlog.options (k VARCHAR(64) PRIMARY KEY, value TEXT)');
   await user.connection.query('TRUNCATE TABLE flux_backlog.options');
@@ -104,7 +105,11 @@ async function nodeInstance(port, t) {
     releaseConnection(id) { if (id !== null) poolConnections[id].disableSocketWrite(); },
   };
   const backlog = load('ClusterOperator/Backlog.js', {
-    './config': config, './DBClient': factory, '../lib/ConnectionPool': pool, '../lib/log': log,
+    './config': config,
+    './DBClient': factory,
+    '../lib/ConnectionPool': pool,
+    '../lib/log': log,
+    '../lib/utill': utill,
   });
   backlog.BLClient = backlogConn;
   backlog.UserDBClient = user;
@@ -204,8 +209,10 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   const authPolicy = operatorAuth.install(transport, () => true, authSettings, { now: () => authNow });
   assert.equal(operatorAuth.hasReplicationPeer(transport, authSettings), false);
   let sequence = 0;
+  const backlogRequests = [];
   transport.on('connection', (socket) => {
     socket.on('getBackLog', async (start, acknowledge) => {
+      backlogRequests.push(start);
       const [records] = await master.user.connection.execute(
         'SELECT seq, query, timestamp FROM flux_backlog.backlog WHERE seq >= ? ORDER BY seq LIMIT 400',
         [start],
@@ -410,22 +417,25 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   recovering.operator.closeMasterConnection();
   const interruptedSnapshot = `B_${Date.now()}`;
   const interruptedFile = path.join(__dirname, '../../dumps', `${interruptedSnapshot}.sql`);
-  fs.writeFileSync(interruptedFile, validDump, { flag: 'wx' });
-  t.after(() => fs.rmSync(interruptedFile, { force: true }));
   const snapshotSequence = master.backlog.sequenceNumber;
-  recovering.backlog.readBeaconFile = async () => ({
+  // More SQL statements than the beacon sequence would require the old unsigned backlog to shift below zero.
+  fs.writeFileSync(interruptedFile, `${validDump}\n${'DO 0;\n'.repeat(snapshotSequence + 5)}`, { flag: 'wx' });
+  t.after(() => fs.rmSync(interruptedFile, { force: true }));
+  const beacon = {
     backupFilename: interruptedSnapshot,
     seqNo: snapshotSequence,
     BackupFilesize: fs.statSync(interruptedFile).size,
-  });
+  };
+  recovering.backlog.readBeaconFile = async () => beacon;
   recovering.recoveryAPI.getApplicationIP = async () => [{ ip: '127.0.0.1' }, { ip: '127.0.0.2' }];
   let primaryAvailable = false;
+  let firstAvailable;
   recovering.recoveryAPI.getStatus = async (ip) => (primaryAvailable && ip === '127.0.0.1' ? {
     status: 'OK',
     masterIP: ip,
     remoteIP: '127.0.0.2',
     sequenceNumber: master.backlog.sequenceNumber,
-    firstSequenceNumber: await master.backlog.getFirstSequenceNumber(),
+    firstSequenceNumber: firstAvailable ?? await master.backlog.getFirstSequenceNumber(),
   } : null);
   recovering.enableRecovery();
   await recovering.backlog.pushKey('snapshotImportFailure', JSON.stringify({
@@ -440,7 +450,28 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.deepEqual(JSON.parse(marker), {
     snapshot: interruptedSnapshot, code: 'IMPORT_RETRY_AWAITING_PRIMARY', sequenceNumber: snapshotSequence,
   });
+  assert.equal(await recovering.backlog.getTotalLogsCount(), 0);
+  assert.equal(await recovering.backlog.getFirstSequenceNumber(), snapshotSequence + 1);
+  assert.equal(await recovering.backlog.rebuildDatabase(snapshotSequence), false);
+
+  // Drop the operator's in-memory state and run the same checkpoint load as startup.
+  recovering.operator.snapshotRetry = null;
+  recovering.operator.importFailure = null;
+  recovering.operator.snapshotRecoveryRequired = false;
+  recovering.backlog.sequenceNumber = 0;
+  recovering.backlog.snapshotCheckpoint = 0;
+  await recovering.backlog.loadSnapshotCheckpoint();
+  recovering.backlog.readBeaconFile = async () => null;
+  assert.equal(recovering.backlog.sequenceNumber, snapshotSequence);
+  assert.equal(await recovering.operator.findMaster(), null);
+  await assert.rejects(recoveringClient.query('SELECT 1'), { errno: 1047 });
+
   primaryAvailable = true;
+  firstAvailable = snapshotSequence + 2;
+  await recovering.operator.doHealthCheck();
+  assert.equal(recovering.operator.masterWSConn, null);
+  assert.equal(recovering.operator.status, 'SYNC');
+  firstAvailable = undefined;
   await recovering.operator.doHealthCheck();
   for (let attempt = 0; attempt < 100 && recovering.operator.status === 'SYNC'; attempt += 1) {
     await timer.setTimeout(20);
@@ -451,4 +482,39 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   assert.equal(await recovering.backlog.getKey('snapshotImportFailure', false, true), null);
   const [rebuilt] = await recoveringClient.query('SELECT id FROM restore_case.trigger_items ORDER BY id');
   assert.deepEqual(rebuilt.map(({ id }) => id), [5, 20]);
+  assert.equal(backlogRequests.at(-1), snapshotSequence + 1);
+  assert.deepEqual((await recovering.backlog.getLogs(0, 10)).map(({ seq }) => seq), [snapshotSequence + 1]);
+  await recovering.backlog.loadSnapshotCheckpoint();
+  assert.equal(recovering.backlog.sequenceNumber, snapshotSequence + 1);
+
+  // Fresh beacon restores use the same local-only import. Legacy backlog rows can contain failed SQL.
+  const [, fresh] = followers;
+  fresh.operator.closeMasterConnection();
+  fresh.enableRecovery();
+  fresh.backlog.readBeaconFile = async () => beacon;
+  fresh.backlog.sequenceNumber = 0;
+  Object.assign(fresh.recoveryAPI, recovering.recoveryAPI);
+  primaryAvailable = false;
+  assert.equal(await fresh.operator.findMaster(), null);
+  assert.equal(fresh.backlog.sequenceNumber, snapshotSequence);
+  assert.equal(await fresh.backlog.getTotalLogsCount(), 0);
+  assert.equal(fresh.operator.status, 'SYNC');
+  const [failedWrite] = await master.backlog.pushQuery('INSERT INTO missing_restore_table VALUES(1)');
+  assert.equal(failedWrite[2].code, 'ER_NO_SUCH_TABLE');
+  primaryAvailable = true;
+  await fresh.operator.doHealthCheck();
+  for (let attempt = 0; attempt < 100 && fresh.operator.status === 'SYNC'; attempt += 1) {
+    await timer.setTimeout(20);
+  }
+  assert.equal(fresh.operator.status, 'IMPORT_FAILED');
+  assert.equal(fresh.operator.getMaster(), null);
+  assert.equal(fresh.backlog.sequenceNumber, snapshotSequence + 1);
+  assert.equal(JSON.parse(await fresh.backlog.getKey('snapshotImportFailure', false, true)).code, 'ER_NO_SUCH_TABLE');
+
+  // A dump SQL failure stops before recording a checkpoint, even after earlier statements succeeded.
+  fs.appendFileSync(interruptedFile, '\nINSERT INTO missing_restore_table VALUES(1);\n');
+  await assert.rejects(fresh.operator.restoreSnapshot(interruptedSnapshot, { sequenceNumber: snapshotSequence }), { code: 'ER_NO_SUCH_TABLE' });
+  assert.equal(fresh.operator.status, 'IMPORT_FAILED');
+  assert.equal(await fresh.backlog.getKey('snapshotCheckpoint', false, true), null);
+  assert.equal(await fresh.backlog.getTotalLogsCount(), 0);
 });

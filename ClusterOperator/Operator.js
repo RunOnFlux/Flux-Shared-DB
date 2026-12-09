@@ -318,15 +318,15 @@ class Operator {
             return;
           }
           log.info(`rollback request from master, rewinding to ${seqNo}`);
-          if (this.status === 'SYNC') {
-            this.status = 'ROLLBACK';
-            await BackLog.rebuildDatabase(seqNo);
+          const previousStatus = this.status;
+          this.status = 'ROLLBACK';
+          if (await BackLog.rebuildDatabase(seqNo) === false) {
+            const beacon = await BackLog.readBeaconFile();
+            await this.failImport(beacon?.backupFilename || 'rollback', new Error('Rollback requires a base snapshot')).catch((error) => log.error(error));
+          } else if (previousStatus === 'SYNC') {
             this.syncLocalDB();
           } else {
-            const tempStatus = this.status;
-            this.status = 'ROLLBACK';
-            await BackLog.rebuildDatabase(seqNo);
-            this.status = tempStatus;
+            this.status = previousStatus;
           }
         });
         this.masterWSConn.on('compressionStart', async (seqNo) => {
@@ -533,6 +533,10 @@ class Operator {
     try {
       if (this.status !== 'ROLLBACK') {
         if (this.IamMaster) {
+          if (BackLog.snapshotCheckpoint) {
+            log.error('Rollback requires a base snapshot because earlier SQL is not in the backlog');
+            return false;
+          }
           this.status = 'ROLLBACK';
           log.info(`rolling back to ${seqNo}`);
           this.serverSocket.emit('rollBack', seqNo);
@@ -1073,6 +1077,8 @@ class Operator {
   // All snapshot imports share one strict parser, durable fence and cleanup path.
   static async restoreSnapshot(snapshot, { replicate = false, sequenceNumber, retryInterrupted = false } = {}) {
     if (this.restoreInProgress) throw new Error('A snapshot restore is already running');
+    const fromBeacon = sequenceNumber !== undefined;
+    if (fromBeacon && (replicate || !Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0)) throw new Error('Invalid snapshot sequence');
     this.restoreInProgress = true;
     try {
       // Persist the consumed retry before any SQL so another interruption cannot restart it again.
@@ -1092,8 +1098,13 @@ class Operator {
       BackLog.exitOnError = false;
       const importer = new SqlImporter({
         requireResult: true,
-        callback: (sql) => {
-          if (retryInterrupted) return BackLog.applySnapshotBacklogQuery(sql, BackLog.sequenceNumber + 1, Date.now());
+        callback: async (sql) => {
+          if (fromBeacon) {
+            const [rows, , error] = await BackLog.UserDBClient.query(sql, true) || [];
+            if (error) throw error;
+            if (rows == null) throw new Error('Snapshot SQL was not confirmed');
+            return rows;
+          }
           return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
         },
       });
@@ -1102,15 +1113,12 @@ class Operator {
       });
       importer.setEncoding('utf8');
       await importer.import(`./dumps/${snapshot}.sql`);
-      if (sequenceNumber !== undefined) {
-        const latest = await BackLog.getLastSequenceNumber();
-        if (await BackLog.shiftBacklogSeqNo(sequenceNumber - latest) === false) throw new Error('Could not align snapshot sequence');
-      }
       if (replicate) await this.notifyRestore('complete', snapshot);
-      if (retryInterrupted) {
-        if (BackLog.sequenceNumber !== sequenceNumber) throw new Error('Retried snapshot did not reach its declared sequence');
-        // A restart while waiting can resume discovery without repeating the local import.
+      if (fromBeacon) {
+        // The dump establishes a baseline. Only subsequent primary records belong in the backlog.
+        await BackLog.saveSnapshotCheckpoint(sequenceNumber);
         await this.markImport(snapshot, IMPORT_RETRY_AWAITING_PRIMARY, sequenceNumber);
+        this.snapshotRetry = { snapshot, latest: sequenceNumber };
       } else {
         await this.clearImportFailure();
       }
@@ -1710,16 +1718,11 @@ class Operator {
       return;
     }
     try {
-      if (!retryInterrupted) {
-        await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo });
-        return;
-      }
       this.closeMasterConnection();
       this.masterNode = null;
       this.IamMaster = false;
-      log.info(`Retrying interrupted snapshot ${beacon.backupFilename} from the beginning`);
-      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted: true });
-      this.snapshotRetry = { snapshot: beacon.backupFilename, latest: beacon.seqNo };
+      if (retryInterrupted) log.info(`Retrying interrupted snapshot ${beacon.backupFilename} from the beginning`);
+      await this.restoreSnapshot(beacon.backupFilename, { sequenceNumber: beacon.seqNo, retryInterrupted });
     } catch (error) { log.error(error); }
   }
 
@@ -1787,9 +1790,10 @@ class Operator {
           retry.latest = Math.max(retry.latest, page.sequenceNumber);
           for (const { seq, query, timestamp } of page.records) {
             if (seq !== BackLog.sequenceNumber + 1 || seq > page.sequenceNumber || retry.invalidated) throw new Error('Snapshot recovery backlog has a sequence gap');
-            if (this.importFailure?.code === IMPORT_RETRY_AWAITING_PRIMARY) {
-              // After applying backlog SQL, a restart cannot assume it still has only the snapshot.
+            if (this.importFailure?.code !== IMPORT_RETRY_IN_PROGRESS) {
+              // Re-fence before applying backlog SQL if writes arrived while clearing the marker.
               await this.markImport(retry.snapshot, IMPORT_RETRY_IN_PROGRESS);
+              recoveryRecorded = false;
               this.status = 'SYNC';
               if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) throw new Error('Master connection changed during snapshot recovery');
             }

@@ -17,6 +17,8 @@ class BackLog {
 
   static sequenceNumber = 0;
 
+  static snapshotCheckpoint = 0;
+
   static bufferSequenceNumber = 0;
 
   static bufferStartSequenceNumber = 0;
@@ -63,7 +65,6 @@ class BackLog {
             ADD UNIQUE INDEX \`seq\`(\`seq\`);`);
         } else {
           log.info('Backlog table already exists, moving on...');
-          this.sequenceNumber = await this.getLastSequenceNumber();
         }
         tableList = await this.BLClient.query(`SELECT * FROM INFORMATION_SCHEMA.tables 
           WHERE table_schema = '${config.dbBacklog}' and table_name = '${config.dbBacklogBuffer}'`);
@@ -85,10 +86,13 @@ class BackLog {
         } else {
           log.info('Backlog options table already exists, moving on...');
         }
-        log.info(`Last Seq No: ${this.sequenceNumber}`);
       }
     } catch (e) {
       log.error(`Error creating backlog: ${e}`);
+    }
+    if (config.dbType === 'mysql') {
+      await this.loadSnapshotCheckpoint();
+      log.info(`Last Seq No: ${this.sequenceNumber}`);
     }
   }
 
@@ -287,7 +291,7 @@ class BackLog {
   * [getLastSequenceNumber]
   * @return {int}
   */
-  static async getLastSequenceNumber(buffer = false) {
+  static async getLastSequenceNumber(buffer = false, required = false) {
     if (!this.BLClient) {
       this.BLClient = await dbClient.createClient();
       if (this.BLClient && config.dbType === 'mysql') await this.BLClient.setDB(config.dbBacklog);
@@ -300,13 +304,16 @@ class BackLog {
           } else {
             records = await this.BLClient.query(`SELECT seq as seqNo FROM ${config.dbBacklogCollection} ORDER BY seq DESC LIMIT 1`);
           }
+          if (Array.isArray(records) && records[0] === null && records[2]) throw records[2];
+          if (required && !Array.isArray(records)) throw new Error('Backlog position read was not confirmed');
           if (records.length) return records[0].seqNo;
         }
       } catch (e) {
+        if (required) throw e;
         log.error(e);
       }
     }
-    return 0;
+    return buffer ? 0 : this.snapshotCheckpoint;
   }
 
   /**
@@ -332,7 +339,7 @@ class BackLog {
         log.error(e);
       }
     }
-    return 0;
+    return !buffer && this.snapshotCheckpoint ? this.snapshotCheckpoint + 1 : 0;
   }
 
   /**
@@ -361,27 +368,19 @@ class BackLog {
     return 0;
   }
 
-  /**
-  * [shiftBacklogSeqNo]
-  * @return {int}
-  */
-  static async shiftBacklogSeqNo(shiftSize = 0) {
-    if (!this.BLClient) {
-      this.BLClient = await dbClient.createClient();
-      if (this.BLClient && config.dbType === 'mysql') await this.BLClient.setDB(config.dbBacklog);
-    } else {
-      try {
-        if (config.dbType === 'mysql') {
-          if (typeof shiftSize === 'number') await this.BLClient.query(`UPDATE ${config.dbBacklogCollection} set seq = seq + ${shiftSize} ORDER BY seq DESC`);
-          this.sequenceNumber = await this.getLastSequenceNumber();
-          log.info(`shifted backlog, current sequenceNumber: ${this.sequenceNumber}`);
-        }
-      } catch (e) {
-        log.error(e);
-        return false;
-      }
-    }
-    return true;
+  static async loadSnapshotCheckpoint() {
+    const stored = await this.getKey('snapshotCheckpoint', false, true);
+    const checkpoint = stored === null ? 0 : Number(stored);
+    if (!Number.isSafeInteger(checkpoint) || checkpoint < 0) throw new Error('Invalid snapshot checkpoint');
+    this.snapshotCheckpoint = checkpoint;
+    this.sequenceNumber = Math.max(checkpoint, await this.getLastSequenceNumber(false, true));
+  }
+
+  static async saveSnapshotCheckpoint(sequenceNumber) {
+    if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 0) throw new Error('Invalid snapshot checkpoint');
+    await this.pushKey('snapshotCheckpoint', sequenceNumber || null, false, true);
+    this.snapshotCheckpoint = sequenceNumber;
+    this.sequenceNumber = sequenceNumber;
   }
 
   /**
@@ -408,7 +407,7 @@ class BackLog {
           await this.BLClient.execute(`DELETE FROM ${config.dbBacklogCollection} where seq<=?`, [seqNo]);
         } else {
           await this.BLClient.query(`DELETE FROM ${config.dbBacklogCollection}`);
-          this.sequenceNumber = 0;
+          this.sequenceNumber = this.snapshotCheckpoint;
         }
       }
     } catch (e) {
@@ -446,6 +445,7 @@ class BackLog {
     await run(this.UserDBClient, `USE ${identifier(config.dbInitDB)}`);
     await run(this.BLClient, `DELETE FROM ${identifier(config.dbBacklogCollection)}`);
     await run(this.BLClient, `TRUNCATE TABLE ${identifier(config.dbBacklogBuffer)}`);
+    if (this.snapshotCheckpoint) await this.saveSnapshotCheckpoint(0);
     this.sequenceNumber = 0;
     this.firstSequenceNumber = 0;
     this.bufferSequenceNumber = 0;
@@ -457,6 +457,10 @@ class BackLog {
   * [rebuildDatabase]
   */
   static async rebuildDatabase(seqNo) {
+    if (this.snapshotCheckpoint) {
+      log.error('Rollback requires a base snapshot because earlier SQL is not in the backlog');
+      return false;
+    }
     if (!this.BLClient) {
       this.BLClient = await dbClient.createClient();
       if (this.BLClient && config.dbType === 'mysql') await this.BLClient.setDB(config.dbBacklog);
@@ -487,6 +491,7 @@ class BackLog {
     }
     this.buffer = [];
     log.info(`DB and backlog rolled back to ${seqNo}`);
+    return true;
   }
 
   /**
@@ -497,6 +502,7 @@ class BackLog {
     try {
       if (config.dbType === 'mysql') {
         await this.BLClient.query(`DROP DATABASE ${config.dbBacklog}`);
+        this.snapshotCheckpoint = 0;
         this.sequenceNumber = 0;
       }
     } catch (e) {
@@ -523,7 +529,7 @@ class BackLog {
           MODIFY COLUMN \`seq\` bigint(0) UNSIGNED NOT NULL FIRST,
           ADD PRIMARY KEY (\`seq\`),
           ADD UNIQUE INDEX \`seq\`(\`seq\`);`);
-        this.sequenceNumber = 0;
+        this.sequenceNumber = this.snapshotCheckpoint;
       }
     } catch (e) {
       log.error(e);

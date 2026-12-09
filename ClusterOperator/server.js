@@ -255,8 +255,9 @@ async function startUI() { // Make async to potentially await DB client init if 
       let { seqNo } = req.body;
       seqNo = seqNo || req.query.seqNo;
       if (seqNo !== undefined && seqNo !== null) { // Check if seqNo is provided
-        await Operator.rollBack(seqNo);
-        res.send({ status: 'OK' });
+        const result = await Operator.rollBack(seqNo);
+        if (result === false) res.status(409).send({ error: 'Rollback requires a base snapshot.' });
+        else res.send({ status: 'OK' });
       } else {
         res.status(400).send({ error: 'Missing sequence number (seqNo).' });
       }
@@ -1440,10 +1441,8 @@ async function initServer() {
             callback({ status: Operator.status });
           });
           socket.on('rollBack', async (seqNo, callback) => {
-            if (Operator.IamMaster) {
-              Operator.rollBack(seqNo);
-            }
-            callback({ status: Operator.status });
+            const result = Operator.IamMaster ? await Operator.rollBack(seqNo) : null;
+            callback({ status: result === false ? 'error' : Operator.status, result });
           });
           socket.on('userSession', async (op, key, value, callback) => {
             if (op === 'add') { IdService.addNewSession(key, value); } else { IdService.removeSession(key); }
