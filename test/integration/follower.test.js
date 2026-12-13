@@ -152,6 +152,7 @@ async function nodeInstance(port, t) {
     emulator.createServer({
       socket,
       getPassword: () => 'secret',
+      serverVersion: user.serverVersion,
       onAuthorize: operator.handleAuthorize,
       appIPList: [],
       onCommand: operator.handleCommand,
@@ -296,6 +297,8 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
       throw new Error(`${error.message}\nOperator logs:\n${follower.messages.slice(-12).join('\n')}`);
     });
     await mariaClient.ping();
+    const [backendVersion] = await mariaClient.query('SELECT VERSION() AS version');
+    assert.equal(mariaClient.serverVersion(), backendVersion.version);
     const mariaRows = await mariaClient.query('SELECT CAST(9007199254740993 AS UNSIGNED) AS n');
     assert.equal(mariaRows[0].n, 9007199254740993n);
     await mariaClient.end();

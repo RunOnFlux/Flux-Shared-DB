@@ -364,6 +364,7 @@ class Operator {
             onStmtResult: this.handleStmtResult,
             operator: this,
             localDB: this.localDB,
+            serverVersion: this.localDB?.serverVersion,
             serverSocket: this.serverSocket,
             masterWSConn: this.masterWSConn,
             BACKLOG_DB: config.dbBacklog,
