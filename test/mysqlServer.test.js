@@ -7,9 +7,15 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const net = require('node:net');
-const { EventEmitter } = require('node:events');
+const tls = require('node:tls');
+const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const { EventEmitter, once } = require('node:events');
 const { Duplex } = require('node:stream');
 const mysql = require('mysql2/promise');
+// The legacy ESLint resolver does not understand this package's CJS exports.
+// eslint-disable-next-line import/no-unresolved
+const maria = require('mariadb');
 const { identify } = require('sql-query-identifier');
 const { token } = require('mysql/lib/protocol/Auth');
 const constants = require('../lib/mysqlConstants');
@@ -29,6 +35,8 @@ function loadModule(relativePath, dependencies) {
     Buffer,
     process,
     console,
+    setTimeout,
+    clearTimeout,
   }, { filename });
   return module.exports;
 }
@@ -52,6 +60,8 @@ function fixture(options = {}, operatorDependencies = {}) {
     './ConnectionPool': pool,
     './log': log,
     crypto,
+    fs,
+    tls,
   });
   const operator = loadModule('ClusterOperator/Operator.js', {
     net,
@@ -82,7 +92,7 @@ function fixture(options = {}, operatorDependencies = {}) {
   server.onPacket = server.normalPacketHandler;
   socket.writes.length = 0;
   return {
-    server, socket, logs, pool, operator,
+    server, socket, logs, pool, operator, emulator,
   };
 }
 
@@ -183,6 +193,8 @@ test('bad, missing, replayed and malformed authentication cannot allocate a conn
   wrong[wrong.length - 1] ^= 1;
   const unsupported = Buffer.from(valid);
   unsupported.writeUInt32LE(constants.CLIENT_PROTOCOL_41);
+  const forgedTLS = Buffer.from(valid);
+  forgedTLS.writeUInt32LE(forgedTLS.readUInt32LE(0) | constants.CLIENT_SSL);
   const unterminated = Buffer.concat([valid.subarray(0, 32), Buffer.from('client')]);
   const truncated = valid.subarray(0, valid.length - 1);
   const missing = Buffer.concat([valid.subarray(0, 32), Buffer.from('client\0\0')]);
@@ -194,7 +206,7 @@ test('bad, missing, replayed and malformed authentication cannot allocate a conn
   oversized[39] = 21;
   for (const [packet, options] of [
     [wrong, {}], [missing, {}], [unterminated, {}], [truncated, {}], [missingDB, {}],
-    [Buffer.alloc(0), {}], [Buffer.alloc(31), {}], [unsupported, {}],
+    [Buffer.alloc(0), {}], [Buffer.alloc(31), {}], [unsupported, {}], [forgedTLS, {}],
     [valid, { salt: Buffer.from('different-salt-123456') }],
     [valid, { getPassword: undefined }], [valid, { getPassword: () => '' }],
     [wrongPlugin, {}], [oversized, {}],
@@ -884,4 +896,251 @@ test('local replication errors reject the originating write and clear its pendin
   await assert.rejects(operator.forwardClientWrite('INSERT INTO t VALUES (1)', 0, master), { errno: 1146 });
   assert.equal(operator.pendingLocalWrites.size, 0);
   assert.ok(logs.some(({ message }) => /replication conn=0 seq=1.*local apply failed/.test(message)));
+});
+
+// Exercise the real Operator listener and MySQL TLS upgrade over TCP with
+// real client implementations. The database pool is isolated as in the other
+// protocol tests so no external database or cluster is required.
+function tlsCertificates(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mysql-tls-test-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const cert = path.join(directory, 'cert.pem');
+  const key = path.join(directory, 'key.pem');
+  const args = ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-keyout', key, '-out', cert, '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'];
+  execFileSync('openssl', args, { stdio: 'ignore' });
+  return { cert, key, ca: fs.readFileSync(cert) };
+}
+
+async function tlsListener(t, settings) {
+  const { emulator, pool, logs } = fixture();
+  const sockets = new Set();
+  const allocated = new Map();
+  const released = [];
+  let nextId = 0;
+  let listener;
+  const config = {
+    externalDBPort: 0, dbUser: 'client', whiteListedIps: '127.0.0.1', ...settings,
+  };
+  const operator = loadModule('ClusterOperator/Operator.js', {
+    net: {
+      ...net,
+      createServer(handler) {
+        listener = net.createServer((socket) => {
+          sockets.add(socket);
+          socket.once('close', () => sockets.delete(socket));
+          handler(socket);
+        });
+        const listen = listener.listen.bind(listener);
+        listener.listen = (port) => listen(port, '127.0.0.1');
+        return listener;
+      },
+    },
+    './config': config,
+    './Security': { getKey: () => TEST_PASSWORD },
+    '../lib/mysqlServer': emulator,
+    '../lib/mysqlConstants': constants,
+    '../lib/log': Object.fromEntries(['error', 'warn', 'info', 'debug'].map((level) => [
+      level, (message) => logs.push({ level, message }),
+    ])),
+  });
+  pool.getFreeConnection = async (socket) => {
+    const id = nextId;
+    nextId += 1;
+    allocated.set(id, socket);
+    return id;
+  };
+  pool.releaseConnection = (id) => { released.push(id); allocated.delete(id); };
+  operator.status = 'OK';
+  operator.localDB = { serverVersion: '8.0.36' };
+  const fields = [{ name: 'value', columnType: constants.MYSQL_TYPE_LONG }];
+  const { handleCommand } = operator;
+  operator.handleCommand = function handleQuery(params) {
+    if (params.command === constants.COM_QUERY) {
+      if (/^SELECT 42/i.test(params.extra.toString())) {
+        this.sendDefinitions(fields);
+        this.sendRows([[42]]);
+      } else {
+        this.sendOK({ message: 'OK' });
+      }
+      return;
+    }
+    handleCommand.call(this, params);
+  };
+  operator.handleStmtResult = async () => ({ fields, rows: [{ value: 42 }] });
+  operator.initInBoundConnections('mysql');
+  assert.ok(listener, logs.map(({ message }) => String(message)).join('\n'));
+  t.after(async () => {
+    for (const socket of allocated.values()) socket.destroy();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => { listener.close(resolve); });
+  });
+  await once(listener, 'listening');
+  return {
+    port: listener.address().port, allocated, released, logs,
+  };
+}
+
+test('MySQL TLS configuration requires a valid certificate and key', (t) => {
+  const { emulator } = fixture();
+  const { cert, key } = tlsCertificates(t);
+  assert.equal(emulator.createTLSContext({}), null);
+  assert.throws(() => emulator.createTLSContext({ dbTLSCert: cert }), /DB_TLS_CERT and DB_TLS_KEY/);
+  assert.throws(() => emulator.createTLSContext({ dbTLSKey: key }), /DB_TLS_CERT and DB_TLS_KEY/);
+  assert.throws(() => emulator.createTLSContext({ dbTLSRequired: true }), /DB_TLS_CERT and DB_TLS_KEY/);
+  assert.throws(() => emulator.createTLSContext({ dbTLSCert: cert, dbTLSKey: cert }));
+  assert.ok(emulator.createTLSContext({ dbTLSCert: cert, dbTLSKey: key }));
+});
+
+test('mysql2 and MariaDB negotiate TLS, authenticate and run queries; optional TLS permits legacy clients', { timeout: 15000 }, async (t) => {
+  const { cert, key, ca } = tlsCertificates(t);
+  const listener = await tlsListener(t, { dbTLSCert: cert, dbTLSKey: key });
+  const options = {
+    host: '127.0.0.1', port: listener.port, user: 'client', password: TEST_PASSWORD,
+  };
+  const secure = await mysql.createConnection({
+    ...options,
+    ssl: {
+      ca, verifyIdentity: true, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2',
+    },
+  });
+  t.after(() => secure.destroy());
+  assert.equal(secure.connection.stream.getProtocol(), 'TLSv1.2');
+  assert.equal(secure.connection.stream.encrypted, true);
+  assert.equal(secure.connection.stream.authorized, true);
+  assert.equal([...listener.allocated.values()][0].encrypted, true);
+  await secure.ping();
+  assert.equal((await secure.query('SELECT 42 AS value'))[0][0].value, 42);
+  assert.equal((await secure.execute('SELECT ? AS value', [42]))[0][0].value, 42);
+  const mariaClient = await maria.createConnection({ ...options, ssl: { ca }, timezone: 'Z' });
+  t.after(() => mariaClient.destroy());
+  assert.equal((await mariaClient.query('SELECT 42 AS value'))[0].value, 42);
+  const plain = await mysql.createConnection(options);
+  t.after(() => plain.destroy());
+  assert.equal(Boolean(plain.connection.stream.encrypted), false);
+  await plain.ping();
+  const serverClosed = Promise.all([...listener.allocated.values()].map((socket) => once(socket, 'close')));
+  await secure.end();
+  await mariaClient.end();
+  await plain.end();
+  await serverClosed;
+  assert.equal(listener.allocated.size, 0);
+  assert.deepEqual(listener.released.sort(), [0, 1, 2]);
+});
+
+test('required MySQL TLS rejects plaintext, untrusted certificates and invalid credentials before pool allocation', { timeout: 15000 }, async (t) => {
+  const { cert, key, ca } = tlsCertificates(t);
+  const listener = await tlsListener(t, { dbTLSCert: cert, dbTLSKey: key, dbTLSRequired: true });
+  const options = {
+    host: '127.0.0.1', port: listener.port, user: 'client', password: TEST_PASSWORD,
+  };
+  await assert.rejects(mysql.createConnection(options), { errno: 1045 });
+  await assert.rejects(mysql.createConnection({ ...options, ssl: {} }), /self.signed certificate/i);
+  await assert.rejects(mysql.createConnection({
+    ...options, host: 'wrong.test', stream: net.connect(listener.port, '127.0.0.1'), ssl: { ca, verifyIdentity: true },
+  }), /hostname\/ip does not match/i);
+  await assert.rejects(mysql.createConnection({ ...options, ssl: { ca }, password: 'wrong' }), { errno: 1045 });
+  await assert.rejects(mysql.createConnection({ ...options, ssl: { ca }, user: 'wrong' }), { errno: 1045 });
+  assert.equal(listener.allocated.size, 0);
+  assert.equal(listener.released.length, 0);
+  const secure = await mysql.createConnection({
+    ...options, ssl: { ca, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' },
+  });
+  t.after(() => secure.destroy());
+  assert.equal(secure.connection.stream.getProtocol(), 'TLSv1.3');
+  await secure.ping();
+  await secure.end();
+});
+
+test('MySQL TLS handles a fragmented SSLRequest followed by a coalesced TLS ClientHello', { timeout: 15000 }, async (t) => {
+  const { cert, key, ca } = tlsCertificates(t);
+  const { port } = await tlsListener(t, { dbTLSCert: cert, dbTLSKey: key, dbTLSRequired: true });
+  const socket = net.connect(port, '127.0.0.1');
+  let pending = Buffer.alloc(0);
+  let combined = false;
+  const stream = new Duplex({
+    read() {},
+    write(chunk, encoding, callback) {
+      if (combined) {
+        socket.write(chunk, callback);
+        return;
+      }
+      pending = Buffer.concat([pending, chunk]);
+      if (pending.length <= 36) {
+        callback();
+        return;
+      }
+      // SSLRequest has a 32-byte payload. First send part of its packet,
+      // then send the remainder together with the start of the TLS record.
+      assert.equal(pending.readUIntLE(0, 3), 32);
+      combined = true;
+      socket.write(pending.subarray(0, 7), () => {
+        setTimeout(() => socket.write(pending.subarray(7), callback), 20);
+      });
+    },
+    final(callback) { socket.end(callback); },
+  });
+  socket.on('data', (data) => stream.push(data));
+  socket.on('end', () => stream.push(null));
+  socket.on('error', (err) => stream.destroy(err));
+  t.after(() => { stream.destroy(); socket.destroy(); });
+  const client = await mysql.createConnection({
+    stream, host: '127.0.0.1', user: 'client', password: TEST_PASSWORD, ssl: { ca },
+  });
+  t.after(() => client.destroy());
+  assert.equal(combined, true);
+  await client.ping();
+  await client.end();
+});
+
+test('MySQL TLS cannot be bypassed by piping plaintext authentication after an SSLRequest', { timeout: 15000 }, async (t) => {
+  const { cert, key } = tlsCertificates(t);
+  const listener = await tlsListener(t, { dbTLSCert: cert, dbTLSKey: key });
+  const socket = net.connect(listener.port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  const [greeting] = await once(socket, 'data');
+  const saltStart = greeting.indexOf(0, 5) + 5;
+  const salt = Buffer.concat([greeting.subarray(saltStart, saltStart + 8), greeting.subarray(saltStart + 27, saltStart + 39)]);
+  assert.equal(salt.length, 20);
+  const request = Buffer.alloc(36);
+  request.writeUIntLE(32, 0, 3);
+  request[3] = 1;
+  request.writeUInt32LE(constants.CLIENT_PROTOCOL_41 | constants.CLIENT_SECURE_CONNECTION | constants.CLIENT_SSL, 4);
+  const login = hello();
+  token(TEST_PASSWORD, salt).copy(login, login.length - 20);
+  const loginHeader = Buffer.alloc(4);
+  loginHeader.writeUIntLE(login.length, 0, 3);
+  loginHeader[3] = 2;
+  const closed = once(socket, 'close');
+  socket.write(Buffer.concat([request, loginHeader, login]));
+  await closed;
+  assert.equal(listener.allocated.size, 0);
+  assert.equal(listener.released.length, 0);
+});
+
+test('MySQL TLS capability is absent when certificates are unset', { timeout: 5000 }, async (t) => {
+  const { port } = await tlsListener(t, {});
+  await assert.rejects(mysql.createConnection({
+    host: '127.0.0.1', port, user: 'client', password: TEST_PASSWORD, ssl: {},
+  }), { code: 'HANDSHAKE_NO_SSL_SUPPORT' });
+});
+
+test('MySQL TLS protocol errors after authentication release the pooled connection', { timeout: 5000 }, async (t) => {
+  const { cert, key, ca } = tlsCertificates(t);
+  const listener = await tlsListener(t, { dbTLSCert: cert, dbTLSKey: key });
+  const raw = net.connect(listener.port, '127.0.0.1');
+  t.after(() => raw.destroy());
+  const client = await mysql.createConnection({
+    stream: raw, user: 'client', password: TEST_PASSWORD, ssl: { ca },
+  });
+  client.on('error', () => {});
+  t.after(() => client.destroy());
+  await client.ping();
+  const [secureSocket] = listener.allocated.values();
+  const closed = new Promise((resolve) => { secureSocket.once('close', resolve); });
+  // Send an invalid TLS record on the underlying transport, after login.
+  raw.write(Buffer.from([0x17, 0x03, 0x03, 0, 1, 0]));
+  await closed;
+  assert.equal(listener.allocated.size, 0);
+  assert.deepEqual(listener.released, [0]);
 });

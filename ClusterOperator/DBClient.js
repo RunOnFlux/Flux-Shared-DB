@@ -10,6 +10,7 @@ class DBClient {
   constructor() {
     this.connection = {};
     this.connected = false;
+    this.serverVersion = null;
     this.InitDB = ''; // Tracks the currently selected DB via setDB
     this.stream = null;
     this.socketCallBack = null; // For potential raw streaming (not used in these APIs)
@@ -120,7 +121,8 @@ class DBClient {
         this.connected = false; // Mark as disconnected during init
 
         await this.createStream();
-        this.stream = createBackendStream(this.stream);
+        let serverVersion;
+        this.stream = createBackendStream(this.stream, (version) => { serverVersion = version; });
         this.stream.on('data', (data) => {
           this.rawCallback(data);
         });
@@ -171,6 +173,7 @@ class DBClient {
           }
         });
 
+        this.serverVersion = serverVersion ?? this.serverVersion;
         this.connected = true;
         log.info('DB connection established successfully.');
         // If an initial DB was set, re-apply it

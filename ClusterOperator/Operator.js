@@ -354,16 +354,20 @@ class Operator {
   static initInBoundConnections(serverType) {
     try {
       if (serverType === 'mysql') {
+        const tlsContext = mySQLServer.createTLSContext(config);
         // init mysql port
         net.createServer((so) => {
           mySQLServer.createServer({
             socket: so,
+            tlsContext,
+            tlsRequired: config.dbTLSRequired,
             getPassword: () => Security.getKey(),
             onAuthorize: this.handleAuthorize,
             onCommand: this.handleCommand,
             onStmtResult: this.handleStmtResult,
             operator: this,
             localDB: this.localDB,
+            serverVersion: this.localDB?.serverVersion,
             serverSocket: this.serverSocket,
             masterWSConn: this.masterWSConn,
             BACKLOG_DB: config.dbBacklog,
