@@ -37,6 +37,11 @@ DB_INTEGRATION=mysql MYSQL_CLI_IMAGE=mysql:8.3.0 node test/integration/follower.
 docker compose -p flux-mysql-echo-test -f test/integration/mariadb-compose.yml -f test/integration/mysql-compose.yml down -v
 ```
 
+Set `DB_INTEGRATION_TLS=1` alongside `DB_INTEGRATION` to run the same client
+authentication, queries, prepared statements and replication checks over required
+MySQL TLS. The test generates a temporary server certificate and configures the
+clients to trust it.
+
 Run the two backends sequentially because they share ports. CI runs each backend
 in a separate matrix job, including the full unit, HTTP, and browser suites.
 `MARIADB_INTEGRATION=1` remains supported for existing callers.

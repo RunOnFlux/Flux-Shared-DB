@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const net = require('node:net');
+const tls = require('node:tls');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { once } = require('node:events');
@@ -38,11 +40,12 @@ function load(relativePath, dependencies) {
     console,
     performance,
     setTimeout: (...args) => setTimeout(...args).unref(),
+    clearTimeout,
   }, { filename });
   return module.exports;
 }
 
-async function nodeInstance(port, t) {
+async function nodeInstance(port, t, tlsSettings) {
   const config = {
     dbHost: '127.0.0.1',
     dbPass: 'secret',
@@ -143,14 +146,19 @@ async function nodeInstance(port, t) {
   operator.findMaster = async () => {};
   const emulator = load('lib/mysqlServer.js', {
     crypto,
+    fs,
+    tls,
     './mysqlConstants': constants,
     './log': log,
     './ConnectionPool': pool,
     './utill': { convertIP: (ip) => ip },
   });
+  const tlsContext = emulator.createTLSContext(tlsSettings);
   const listener = net.createServer((socket) => {
     emulator.createServer({
       socket,
+      tlsContext,
+      tlsRequired: tlsSettings.dbTLSRequired,
       getPassword: () => 'secret',
       serverVersion: user.serverVersion,
       onAuthorize: operator.handleAuthorize,
@@ -192,6 +200,19 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   const nodes = [];
   const clients = [];
   const applications = [];
+  const tlsSettings = {};
+  const clientTLS = {};
+  if (process.env.DB_INTEGRATION_TLS === '1') {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-db-integration-tls-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    tlsSettings.dbTLSCert = path.join(directory, 'cert.pem');
+    tlsSettings.dbTLSKey = path.join(directory, 'key.pem');
+    tlsSettings.dbTLSRequired = true;
+    await promisify(execFile)('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-keyout', tlsSettings.dbTLSKey, '-out', tlsSettings.dbTLSCert, '-subj', '/CN=localhost',
+      '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1']);
+    clientTLS.ssl = { ca: fs.readFileSync(tlsSettings.dbTLSCert), verifyIdentity: true };
+  }
   t.after(async () => {
     for (const client of clients) client.destroy();
     for (const node of nodes) {
@@ -200,7 +221,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     }
     await Promise.all(applications);
   });
-  for (const port of [17306, 17307, 17308]) nodes.push(await nodeInstance(port, t));
+  for (const port of [17306, 17307, 17308]) nodes.push(await nodeInstance(port, t, tlsSettings));
   const [master, ...followers] = nodes;
   const transport = new SocketServer(0, { transports: ['websocket'] });
   await once(transport.httpServer, 'listening');
@@ -265,9 +286,10 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   for (const [index, follower] of followers.entries()) {
     if (index === 0 && process.env.MYSQL_CLI_IMAGE) {
       const run = promisify(execFile);
+      const cliTLS = tlsSettings.dbTLSRequired ? ['--ssl-mode=REQUIRED'] : ['--ssl-mode=DISABLED'];
       const args = ['run', '--rm', '--network', 'host', '--entrypoint', 'mysql', process.env.MYSQL_CLI_IMAGE,
         '--protocol=TCP', '--host=127.0.0.1', `--port=${follower.port}`, '--user=root',
-        '--ssl-mode=DISABLED', '--default-auth=caching_sha2_password', '--skip-column-names', '--execute=SELECT 1'];
+        ...cliTLS, '--default-auth=caching_sha2_password', '--skip-column-names', '--execute=SELECT 1'];
       const { stdout } = await run('docker', [...args, '--password=secret'], { timeout: 20000 });
       assert.equal(stdout.trim(), '1');
       const beforeBadCLI = follower.allocatedConnections();
@@ -285,14 +307,16 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
         { user: 'wrong-user', password: 'secret' },
       ]) {
         await assert.rejects(
-          createConnection({ host: '127.0.0.1', port: follower.port, ...credentials }),
+          createConnection({
+            host: '127.0.0.1', port: follower.port, ...clientTLS, ...credentials,
+          }),
           (error) => error.errno === 1045 && error.sqlState === '28000',
         );
       }
     }
     assert.equal(follower.allocatedConnections(), beforeAuthFailures);
     const mariaClient = await mariadb.createConnection({
-      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret',
+      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret', ...clientTLS,
     }).catch((error) => {
       throw new Error(`${error.message}\nOperator logs:\n${follower.messages.slice(-12).join('\n')}`);
     });
@@ -303,7 +327,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     assert.equal(mariaRows[0].n, 9007199254740993n);
     await mariaClient.end();
     const client = await mysql.createConnection({
-      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret', multipleStatements: true, supportBigNumbers: true, bigNumberStrings: true,
+      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret', ...clientTLS, multipleStatements: true, supportBigNumbers: true, bigNumberStrings: true,
     });
     clients.push(client);
     // Raw reads must preserve values with standard backend metadata on either engine.
@@ -398,7 +422,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   }
   for (const follower of followers) {
     await assert.rejects(mysql.createConnection({
-      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret',
+      host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret', ...clientTLS,
     }), { errno: 1045 });
   }
   fs.writeFileSync(snapshotFile, validDump);

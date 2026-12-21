@@ -109,9 +109,30 @@ Automatic local-network access is limited to valid RFC1918 IPv4 addresses: `10.0
 
 The master requires an admitted replication peer before accepting DB clients or treating its incoming peer connection as healthy. Raw Engine.IO sessions, rejected proofs, and new clients explicitly declaring a discovery role do not satisfy this check. New persistent peers identify their replica role, while new discovery clients explicitly declare a discovery role. Older peers without a role field remain eligible once admitted, including while importing an initial snapshot before any backlog request. Proof-bearing older peers must authenticate; unauthenticated legacy peers count only during the grace period.
 
-This interface exposes a single configured account backed by the existing privileged connection pool; it does not implement separate MySQL user accounts or per-user grants. The operator API secret is separate and is not a MySQL login password. The emulator continues to use its existing native-password wire protocol without MySQL TLS support.
+This interface exposes a single configured account backed by the existing privileged connection pool; it does not implement separate MySQL user accounts or per-user grants. The operator API secret is separate and is not a MySQL login password. The emulator uses its native-password wire protocol over either a plaintext or a configured TLS connection.
 
 Regression coverage includes malformed and replayed handshakes, commands pipelined after failed authentication, and username rejection on trusted IPs. The [three-node integration test](test/integration/README.md) also checks correct, incorrect, and missing credentials with real mysql2 and MariaDB clients, then verifies authenticated replication.
+
+### MySQL client TLS
+
+Configure `DB_TLS_CERT` and `DB_TLS_KEY` on every Operator replica with paths to a PEM server certificate (including any intermediate certificates) and its PEM private key. The MySQL interface on port `3307` then advertises TLS and upgrades the connection before authenticating the client. TLS 1.2 and newer are supported. Restart the Operator to load new certificates. An incomplete or invalid certificate configuration prevents the MySQL listener from starting.
+
+Existing clients can still connect without TLS by default. To require encryption for every MySQL client, set `DB_TLS_REQUIRED=true` alongside the certificate and key. Configure clients to trust the issuing CA and verify the certificate's hostname or IP address. For example, with mysql2:
+
+```js
+const mysql = require('mysql2/promise');
+const fs = require('node:fs');
+
+const connection = await mysql.createConnection({
+  host: 'db.example.com',
+  port: 3307,
+  user: process.env.DB_USER,
+  password: process.env.DB_INIT_PASS,
+  ssl: { ca: fs.readFileSync('/path/to/ca.pem'), verifyIdentity: true },
+});
+```
+
+The `SSL` UI setting and `OPERATOR_TLS_*` replication API settings are independent of MySQL client TLS. The existing MySQL username, password, IP and cluster-readiness checks also apply to encrypted connections.
 
 ### Operator API authentication
 
@@ -154,6 +175,8 @@ When migrating from the DB-password fallback, keep `DB_INIT_PASS` unchanged and 
 |`OPERATOR_TLS_CA` | PEM CA file for validating operator peer certificates | System trust store |
 |`OPERATOR_TLS_SERVERNAME` | Certificate DNS identity when dialing peer IPs | Peer IP |
 |`DB_USER` | Username that can authenticate with the Operator | `root` |
+|`DB_TLS_CERT` / `DB_TLS_KEY` | PEM certificate and private key file paths for the MySQL interface; set both | Unset (plaintext) |
+|`DB_TLS_REQUIRED` | Reject plaintext MySQL client connections; requires certificate and key | `false` |
 |`DISABLE_MAINTENANCE_LOGIN` | Set to `true` on every Operator replica to disable maintenance administrator login. Owner login remains enabled; existing sessions are not revoked. Restart required. | `false` |
 |`DB_PORT` | External DB port for the DB Interface, first item in the Ports array | Required |
 |`API_PORT` | External API port for cluster communication, second item in the Ports array | Required |
