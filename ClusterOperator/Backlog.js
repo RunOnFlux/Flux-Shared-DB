@@ -128,7 +128,7 @@ class BackLog {
           }
           const seqForThis = this.sequenceNumber;
           this.BLClient.query('SET sql_log_bin = 0;');
-          const BLResult = this.BLClient.execute(
+          this.BLClient.execute(
             `INSERT INTO ${config.dbBacklogCollection} (seq, query, timestamp) VALUES (?,?,?)`,
             [seqForThis, query, timestamp],
           );
@@ -139,27 +139,18 @@ class BackLog {
           }, 20 * 60);
           */
           this.writeLock = false;
-          // Abort query execution if there is an error in backlog insert
-          if (false && Array.isArray(BLResult) && BLResult[2]) {
-            log.error(`Error in SQL: ${JSON.stringify(BLResult[2])}`);
+          if (connId === false) {
+            result = await this.UserDBClient.query(query, false, fullQuery);
+          } else if (connId >= 0) {
+            result = await ConnectionPool.getConnectionById(connId).query(query, false, fullQuery);
+          }
+          const totalT = performance.now() - startTime;
+          if (this.executeLogs) log.info(`executed ${seqForThis}, (${firstQ}, ${totalT})`);
+          if (Array.isArray(result) && result[2]) {
+            log.error(`Error in SQL: ${JSON.stringify(result[2])}`);
             if (this.exitOnError) {
               log.info(`error executing query, ${query}, ${seq}`, 'red');
               // process.exit(1);
-            }
-          } else {
-            if (connId === false) {
-              result = await this.UserDBClient.query(query, false, fullQuery);
-            } else if (connId >= 0) {
-              result = await ConnectionPool.getConnectionById(connId).query(query, false, fullQuery);
-            }
-            const totalT = performance.now() - startTime;
-            if (this.executeLogs) log.info(`executed ${seqForThis}, (${firstQ}, ${totalT})`);
-            if (Array.isArray(result) && result[2]) {
-              log.error(`Error in SQL: ${JSON.stringify(result[2])}`);
-              if (this.exitOnError) {
-                log.info(`error executing query, ${query}, ${seq}`, 'red');
-                // process.exit(1);
-              }
             }
           }
           return [result, seqForThis, timestamp];
