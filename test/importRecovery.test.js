@@ -436,6 +436,62 @@ test('retries an interrupted snapshot and keeps the replica fenced through backl
   assert.equal(backlog.sequenceNumber, 102);
 });
 
+async function awaitingCatchUp() {
+  const fixture = interruptedImportFixture();
+  const { operator, state } = fixture;
+  const { primary } = state;
+  state.primary = null;
+  await operator.findMaster();
+  state.primary = primary;
+  operator.initMasterConnection = () => { operator.masterWSConn = { connected: true }; };
+  await operator.doHealthCheck();
+  assert.equal(operator.masterNode, fixture.ip);
+  let checks = 0;
+  const answerAfter = (missed, answer = primary) => Object.defineProperty(state, 'primary', {
+    configurable: true,
+    get: () => { checks += 1; return checks > missed ? answer : null; },
+  });
+  return {
+    ...fixture, primary, answerAfter, checks: () => checks,
+  };
+}
+
+test('catch-up after a snapshot import retries a master status check that gets no answer', async () => {
+  const {
+    operator, backlog, state, ip, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(2);
+  await operator.syncLocalDB();
+  assert.equal(checks(), 4);
+  assert.equal(operator.status, 'OK');
+  assert.equal(operator.getMaster(), ip);
+  assert.equal(backlog.sequenceNumber, 102);
+  assert.equal(state.marker, null);
+});
+
+test('catch-up after a snapshot import still fails when the master never answers', async () => {
+  const {
+    operator, backlog, state, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(Infinity);
+  await operator.syncLocalDB();
+  assert.equal(checks(), 5);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.equal(operator.getMaster(), null);
+  assert.equal(backlog.sequenceNumber, 100);
+  assert.ok(!state.events.some((event) => event.startsWith('apply')));
+});
+
+test('catch-up after a snapshot import stops at once when the master answers that it cannot continue', async () => {
+  const {
+    operator, primary, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(0, { ...primary, firstSequenceNumber: 102 });
+  await operator.syncLocalDB();
+  assert.equal(checks(), 1);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+});
+
 test('waits for a complete snapshot and an unambiguous primary that retains the required backlog', async () => {
   const {
     operator, calls, state, ip,

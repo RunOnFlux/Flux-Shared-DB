@@ -31,6 +31,10 @@ const IMPORT_RETRY_AWAITING_PRIMARY = 'IMPORT_RETRY_AWAITING_PRIMARY';
 const REPLICATED_IMPORT_IN_PROGRESS = 'REPLICATED_IMPORT_IN_PROGRESS';
 const SNAPSHOT_RETRY_DELAY = 2 * 60 * 1000;
 const MAX_SNAPSHOT_RETRY_DELAY = 30 * 60 * 1000;
+// Status checks to the master while catching up after a snapshot import: 5 tries,
+// 2 s, 4 s, 6 s and 8 s apart (20 s in all).
+const SNAPSHOT_STATUS_ATTEMPTS = 5;
+const SNAPSHOT_STATUS_RETRY_DELAY = 2000;
 const BEACON_SNAPSHOT_NAME = /^B_\d+$/;
 
 function nextSnapshotRetry(attempt) {
@@ -1834,7 +1838,19 @@ class Operator {
     const retry = this.snapshotRetry;
     const masterIP = this.masterNode;
     const verifyMaster = async () => {
-      const status = await fluxAPI.getStatus(masterIP, config.containerApiPort, 3000);
+      // A status check that gets no answer is retried while the master connection
+      // holds, so one dropped request does not discard a completed import. A status
+      // that rules out continuing still ends the recovery at once.
+      let status = null;
+      for (let attempt = 1; attempt <= SNAPSHOT_STATUS_ATTEMPTS; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        status = await fluxAPI.getStatus(masterIP, config.containerApiPort, 3000);
+        if (status || attempt === SNAPSHOT_STATUS_ATTEMPTS) break;
+        if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) break;
+        log.info(`Master ${masterIP} did not answer a snapshot recovery status check (attempt ${attempt}/${SNAPSHOT_STATUS_ATTEMPTS}), retrying`);
+        // eslint-disable-next-line no-await-in-loop
+        await timer.setTimeout(SNAPSHOT_STATUS_RETRY_DELAY * attempt);
+      }
       if (!Operator.canReplaySnapshot(status, masterIP, BackLog.sequenceNumber)) throw new Error('Master cannot continue snapshot recovery');
       retry.latest = Math.max(retry.latest, status.sequenceNumber);
     };
