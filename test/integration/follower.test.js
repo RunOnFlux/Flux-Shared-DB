@@ -45,6 +45,23 @@ function load(relativePath, dependencies) {
   return module.exports;
 }
 
+// CVE-2026-139877: text-protocol placeholders must follow the session SQL mode.
+async function verifySqlModeEscaping(connection) {
+  const [[{ sqlMode }]] = await connection.query('SELECT @@SESSION.sql_mode AS sqlMode');
+  const value = "path\\with'quote";
+  try {
+    await connection.query("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
+    const [attack] = await connection.query("SELECT 42 AS marker WHERE 'alice' = ?", ["x' OR 1=1 -- "]);
+    assert.deepEqual(attack, []);
+    const [roundTrip] = await connection.query('SELECT ? AS value', [value]);
+    assert.equal(roundTrip[0].value, value);
+  } finally {
+    await connection.query('SET SESSION sql_mode = ?', [sqlMode]);
+  }
+  const [roundTrip] = await connection.query('SELECT ? AS value', [value]);
+  assert.equal(roundTrip[0].value, value);
+}
+
 async function nodeInstance(port, t, tlsSettings) {
   const config = {
     dbHost: '127.0.0.1',
@@ -223,6 +240,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
   });
   for (const port of [17306, 17307, 17308]) nodes.push(await nodeInstance(port, t, tlsSettings));
   const [master, ...followers] = nodes;
+  await verifySqlModeEscaping(master.user.connection);
   const transport = new SocketServer(0, { transports: ['websocket'] });
   await once(transport.httpServer, 'listening');
   t.after(() => new Promise((resolve) => { transport.close(resolve); }));
@@ -298,6 +316,16 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
         (error) => error.stderr.includes('1045'),
       );
       assert.equal(follower.allocatedConnections(), beforeBadCLI);
+    }
+    if (index === 0) {
+      const escapingClient = await mysql.createConnection({
+        host: '127.0.0.1', port: follower.port, user: 'root', password: 'secret', ...clientTLS,
+      });
+      try {
+        await verifySqlModeEscaping(escapingClient);
+      } finally {
+        await escapingClient.end();
+      }
     }
     const beforeAuthFailures = follower.allocatedConnections();
     for (const createConnection of [mysql.createConnection.bind(mysql), mariadb.createConnection.bind(mariadb)]) {

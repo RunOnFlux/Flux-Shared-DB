@@ -22,7 +22,7 @@
     "md5": "^2.3.0",
     "memory-cache": "^0.2.0",
     "mysql": "^2.18.1",
-    "mysql2": "3.24.6",
+    "mysql2": "3.27.0",
     "nano-ethereum-signer": "^0.1.2",
     "node-forge": "^1.4.4",
     "path": "^0.12.7",
