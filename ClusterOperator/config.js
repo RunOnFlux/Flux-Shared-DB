@@ -4,6 +4,9 @@ module.exports = {
   clientType: process.env.CLIENT_TYPE || 'mysql',
   dbUser: process.env.DB_USER || 'root',
   dbPass: process.env.DB_INIT_PASS || 'secret',
+  dbBackendAllowPublicKeyRetrieval: process.env.DB_BACKEND_ALLOW_PUBLIC_KEY_RETRIEVAL === undefined
+    || process.env.DB_BACKEND_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true',
+  dbBackendServerPublicKey: process.env.DB_BACKEND_SERVER_PUBLIC_KEY,
   operatorApiSecret: process.env.OPERATOR_API_SECRET,
   operatorApiSecretSecondary: process.env.OPERATOR_API_SECRET_SECONDARY,
   operatorAuthEnforceAt: process.env.OPERATOR_AUTH_ENFORCE_AT,

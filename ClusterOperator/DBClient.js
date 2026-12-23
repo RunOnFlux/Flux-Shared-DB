@@ -1,6 +1,7 @@
 /* eslint-disable no-unused-vars */
 const mySql = require('mysql2/promise');
 const net = require('net');
+const fs = require('fs');
 const { createBackendStream } = require('../lib/mysqlBackendStream');
 const config = require('./config');
 const Security = require('./Security');
@@ -147,10 +148,17 @@ class DBClient {
         };
           // --- *** DATE FIX ENDS HERE *** ---
 
+        // MySQL 8 may require full caching_sha2_password authentication after a
+        // restart or cache miss. Preserve the historical behavior for the local
+        // DB component while allowing operators to require a pinned RSA key.
+        const serverPublicKey = config.dbBackendServerPublicKey
+          ? fs.readFileSync(config.dbBackendServerPublicKey) : undefined;
         this.connection = await mySql.createConnection({
           password: Security.getKey(),
           user: config.dbUser,
           stream: this.stream,
+          allowPublicKeyRetrieval: config.dbBackendAllowPublicKeyRetrieval,
+          serverPublicKey,
           supportBigNumbers: true,
           jsonStrings: true,
           connectTimeout: 15000, // Reduced timeout
