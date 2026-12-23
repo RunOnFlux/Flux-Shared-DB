@@ -1069,8 +1069,15 @@ class Operator {
     }
     if (phase !== 'complete') throw new Error('Unknown snapshot restore phase');
     await this.clearImportFailure();
+    await this.dropPreservedDatabase();
     this.restoringSnapshot = null;
     this.status = 'OK';
+  }
+
+  // The data set aside before an import is only dropped once an import has
+  // replaced it. Failing to drop it costs disk space, not correctness.
+  static async dropPreservedDatabase() {
+    try { await BackLog.dropPreservedDatabase?.(); } catch (error) { log.error(error); }
   }
 
   static queueRestoreQuery(query, sequenceNumber, timestamp) {
@@ -1095,6 +1102,7 @@ class Operator {
     const fromBeacon = sequenceNumber !== undefined;
     if (fromBeacon && (replicate || !Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0)) throw new Error('Invalid snapshot sequence');
     this.restoreInProgress = true;
+    let foreignKeyChecksOff = null;
     try {
       // A restart during the import must honor the retry delay before rebuilding again.
       const importCode = retryInterrupted ? IMPORT_RETRY_IN_PROGRESS : (replicate ? REPLICATED_IMPORT_IN_PROGRESS : IMPORT_IN_PROGRESS);
@@ -1114,23 +1122,31 @@ class Operator {
       BackLog.executeLogs = false;
       // SQL errors must reject the import, never terminate before recording failure.
       BackLog.exitOnError = false;
-      const importer = new SqlImporter({
-        requireResult: true,
-        callback: async (sql) => {
-          if (fromBeacon) {
-            const [rows, , error] = await BackLog.UserDBClient.query(sql, true) || [];
-            if (error) throw error;
-            if (rows == null) throw new Error('Snapshot SQL was not confirmed');
-            return rows;
-          }
-          return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
-        },
-      });
+      const execute = async (sql) => {
+        if (fromBeacon) {
+          const [rows, , error] = await BackLog.UserDBClient.query(sql, true) || [];
+          if (error) throw error;
+          if (rows == null) throw new Error('Snapshot SQL was not confirmed');
+          return rows;
+        }
+        return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
+      };
+      const importer = new SqlImporter({ requireResult: true, callback: execute });
       importer.onProgress(({ bytes_processed: processed, total_bytes: total }) => {
         BackLog.compressionTask = total ? Math.floor((processed / total) * 100) : 0;
       });
       importer.setEncoding('utf8');
+      // Dumps list tables alphabetically, so a table can reference one created
+      // later in the file. Checks are off for the import, through the same
+      // channel that runs its statements, and back on once it completes.
+      // After a failure only the local session is reset: a replicated restore
+      // must not send writes once it has failed.
+      await execute('SET FOREIGN_KEY_CHECKS=0');
+      if (fromBeacon) foreignKeyChecksOff = execute;
       await importer.import(`./dumps/${snapshot}.sql`);
+      foreignKeyChecksOff = null;
+      await execute('SET FOREIGN_KEY_CHECKS=1');
+      await this.dropPreservedDatabase();
       if (replicate) await this.notifyRestore('complete', snapshot);
       if (fromBeacon) {
         // The dump establishes a baseline. Only subsequent primary records belong in the backlog.
@@ -1143,6 +1159,9 @@ class Operator {
       this.status = replicate ? 'OK' : 'SYNC';
       BackLog.compressionTask = -1;
     } catch (error) {
+      if (foreignKeyChecksOff) {
+        try { await foreignKeyChecksOff('SET FOREIGN_KEY_CHECKS=1'); } catch (resetError) { log.error(resetError); }
+      }
       // Followers are already fenced before any database reset or imported SQL.
       if (replicate && this.restoringSnapshot) {
         try { await this.notifyRestore('failed', snapshot); } catch (notifyError) { log.error(notifyError); }
