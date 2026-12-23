@@ -21,6 +21,7 @@ const { Server: SocketServer } = require('socket.io');
 const socketClient = require('socket.io-client');
 const { identify } = require('sql-query-identifier');
 const constants = require('../../lib/mysqlConstants');
+const defaults = require('../../ClusterOperator/config');
 const operatorAuth = require('../../lib/operatorAuth');
 const backendStream = require('../../lib/mysqlBackendStream');
 const Importer = require('../../lib/mysqlimport');
@@ -62,10 +63,54 @@ async function verifySqlModeEscaping(connection) {
   assert.equal(roundTrip[0].value, value);
 }
 
-async function nodeInstance(port, t, tlsSettings) {
+// The health check or an earlier login can warm MySQL's password cache.
+// Force a new account whose first real login exercises the full RSA handshake.
+async function verifyColdBackendAuth(factory, config, admin, messages, t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-db-backend-key-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const user = `cold_${crypto.randomBytes(6).toString('hex')}`;
+  const pinnedUser = `${user}_pinned`;
+  const original = { ...config };
+  await admin.query(`CREATE USER '${user}'@'%' IDENTIFIED WITH caching_sha2_password BY 'secret'`);
+  await admin.query(`CREATE USER '${pinnedUser}'@'%' IDENTIFIED WITH caching_sha2_password BY 'secret'`);
+  try {
+    Object.assign(config, { dbUser: user, dbBackendAllowPublicKeyRetrieval: false });
+    assert.equal(await factory.createClient(), null);
+    assert.ok(messages.some((message) => message.includes('needs the server\'s RSA public key')));
+
+    Object.assign(config, { dbBackendAllowPublicKeyRetrieval: original.dbBackendAllowPublicKeyRetrieval });
+    const cold = await factory.createClient();
+    assert.ok(cold?.connected, messages.join('\n'));
+    try {
+      const [[{ account }]] = await cold.connection.query('SELECT CURRENT_USER() AS account');
+      assert.equal(account, `${user}@%`);
+    } finally { await cold.close(); }
+
+    const [[key]] = await admin.query("SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'");
+    assert.match(key.Value, /BEGIN PUBLIC KEY/);
+    Object.assign(config, {
+      dbUser: pinnedUser,
+      dbBackendAllowPublicKeyRetrieval: false,
+      dbBackendServerPublicKey: path.join(directory, 'backend-public-key.pem'),
+    });
+    fs.writeFileSync(config.dbBackendServerPublicKey, key.Value);
+    const pinned = await factory.createClient();
+    assert.ok(pinned?.connected, messages.join('\n'));
+    try {
+      const [[{ account }]] = await pinned.connection.query('SELECT CURRENT_USER() AS account');
+      assert.equal(account, `${pinnedUser}@%`);
+    } finally { await pinned.close(); }
+  } finally {
+    Object.assign(config, original, { dbBackendServerPublicKey: original.dbBackendServerPublicKey });
+    await admin.query(`DROP USER '${user}'@'%', '${pinnedUser}'@'%'`);
+  }
+}
+
+async function nodeInstance(port, t, tlsSettings, databaseEngine) {
   const config = {
     dbHost: '127.0.0.1',
     dbPass: 'secret',
+    dbBackendAllowPublicKeyRetrieval: defaults.dbBackendAllowPublicKeyRetrieval,
     DBAppName: 'integration-test',
     dbPort: port,
     dbType: 'mysql',
@@ -83,6 +128,7 @@ async function nodeInstance(port, t, tlsSettings) {
   const log = Object.fromEntries(['info', 'debug', 'warn', 'error'].map((level) => [level, (message) => messages.push(String(message))]));
   const factory = load('ClusterOperator/DBClient.js', {
     'mysql2/promise': mysql,
+    fs,
     '../lib/mysqlBackendStream': backendStream,
     net,
     './config': config,
@@ -100,6 +146,9 @@ async function nodeInstance(port, t, tlsSettings) {
     for (const conn of connections) await conn.close();
   });
   const user = await connection();
+  if (databaseEngine === 'mysql' && port === 17306) {
+    await verifyColdBackendAuth(factory, config, user.connection, messages, t);
+  }
   await user.connection.query('CREATE DATABASE IF NOT EXISTS flux_backlog');
   await user.connection.query('CREATE TABLE IF NOT EXISTS flux_backlog.backlog (seq BIGINT UNSIGNED PRIMARY KEY, query LONGTEXT, timestamp BIGINT)');
   await user.connection.query('TRUNCATE TABLE flux_backlog.backlog');
@@ -238,7 +287,7 @@ test(`three ${databaseEngine || 'database'} nodes: raw values, follower replicat
     }
     await Promise.all(applications);
   });
-  for (const port of [17306, 17307, 17308]) nodes.push(await nodeInstance(port, t, tlsSettings));
+  for (const port of [17306, 17307, 17308]) nodes.push(await nodeInstance(port, t, tlsSettings, databaseEngine));
   const [master, ...followers] = nodes;
   await verifySqlModeEscaping(master.user.connection);
   const transport = new SocketServer(0, { transports: ['websocket'] });

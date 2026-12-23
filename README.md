@@ -134,6 +134,8 @@ const connection = await mysql.createConnection({
 
 The `SSL` UI setting and `OPERATOR_TLS_*` replication API settings are independent of MySQL client TLS. The existing MySQL username, password, IP and cluster-readiness checks also apply to encrypted connections.
 
+The Operator connects to its internal MySQL DB component using the configured database credentials. MySQL 8 can request full `caching_sha2_password` authentication when its authentication cache is cold. For compatibility with existing deployments, `DB_BACKEND_ALLOW_PUBLIC_KEY_RETRIEVAL` defaults to `true` on this backend connection. Automatic RSA key retrieval over TCP trusts the network path; use it on a trusted application network or loopback. To pin the backend server's RSA public key, supply its trusted PEM file via `DB_BACKEND_SERVER_PUBLIC_KEY` and set `DB_BACKEND_ALLOW_PUBLIC_KEY_RETRIEVAL=false`. The driver uses that key for full authentication.
+
 ### Operator API authentication
 
 Updated operator clients always send a session-bound HMAC proof. This release accepts legacy connections without proofs from allowed operator IPs until **2026-10-25 at 17:48:17 UTC**, then requires authentication for discovery, election, replication, key exchange, and session synchronization. This is a fixed release cutoff, not 48 hours after each restart. Invalid proofs and unauthorized IPs are rejected even during the grace period. The previous shared-IP exposure remains during that period.
@@ -175,6 +177,8 @@ When migrating from the DB-password fallback, keep `DB_INIT_PASS` unchanged and 
 |`OPERATOR_TLS_CA` | PEM CA file for validating operator peer certificates | System trust store |
 |`OPERATOR_TLS_SERVERNAME` | Certificate DNS identity when dialing peer IPs | Peer IP |
 |`DB_USER` | Username that can authenticate with the Operator | `root` |
+|`DB_BACKEND_ALLOW_PUBLIC_KEY_RETRIEVAL` | Permit RSA public-key retrieval for MySQL authentication on the trusted internal DB connection | `true` |
+|`DB_BACKEND_SERVER_PUBLIC_KEY` | Path to a trusted PEM RSA public key for the backend MySQL server | Unset |
 |`DB_TLS_CERT` / `DB_TLS_KEY` | PEM certificate and private key file paths for the MySQL interface; set both | Unset (plaintext) |
 |`DB_TLS_REQUIRED` | Reject plaintext MySQL client connections; requires certificate and key | `false` |
 |`DISABLE_MAINTENANCE_LOGIN` | Set to `true` on every Operator replica to disable maintenance administrator login. Owner login remains enabled; existing sessions are not revoked. Restart required. | `false` |

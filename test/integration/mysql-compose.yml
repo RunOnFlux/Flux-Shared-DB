@@ -5,7 +5,9 @@ x-mysql: &mysql
     MYSQL_ROOT_PASSWORD: secret
     MYSQL_ROOT_HOST: '%'
   healthcheck:
-    test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-psecret']
+    # mysqladmin ping succeeds when the TCP server responds, even if access is
+    # denied. A separate account avoids warming the application's auth cache.
+    test: ['CMD', 'mysqladmin', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--user=shared_db_healthcheck', 'ping', '--silent']
     interval: 2s
     timeout: 2s
     retries: 60
