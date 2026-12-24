@@ -128,7 +128,7 @@ class BackLog {
           }
           const seqForThis = this.sequenceNumber;
           this.BLClient.query('SET sql_log_bin = 0;');
-          const BLResult = this.BLClient.execute(
+          this.BLClient.execute(
             `INSERT INTO ${config.dbBacklogCollection} (seq, query, timestamp) VALUES (?,?,?)`,
             [seqForThis, query, timestamp],
           );
@@ -139,27 +139,18 @@ class BackLog {
           }, 20 * 60);
           */
           this.writeLock = false;
-          // Abort query execution if there is an error in backlog insert
-          if (false && Array.isArray(BLResult) && BLResult[2]) {
-            log.error(`Error in SQL: ${JSON.stringify(BLResult[2])}`);
+          if (connId === false) {
+            result = await this.UserDBClient.query(query, false, fullQuery);
+          } else if (connId >= 0) {
+            result = await ConnectionPool.getConnectionById(connId).query(query, false, fullQuery);
+          }
+          const totalT = performance.now() - startTime;
+          if (this.executeLogs) log.info(`executed ${seqForThis}, (${firstQ}, ${totalT})`);
+          if (Array.isArray(result) && result[2]) {
+            log.error(`Error in SQL: ${JSON.stringify(result[2])}`);
             if (this.exitOnError) {
               log.info(`error executing query, ${query}, ${seq}`, 'red');
               // process.exit(1);
-            }
-          } else {
-            if (connId === false) {
-              result = await this.UserDBClient.query(query, false, fullQuery);
-            } else if (connId >= 0) {
-              result = await ConnectionPool.getConnectionById(connId).query(query, false, fullQuery);
-            }
-            const totalT = performance.now() - startTime;
-            if (this.executeLogs) log.info(`executed ${seqForThis}, (${firstQ}, ${totalT})`);
-            if (Array.isArray(result) && result[2]) {
-              log.error(`Error in SQL: ${JSON.stringify(result[2])}`);
-              if (this.exitOnError) {
-                log.info(`error executing query, ${query}, ${seq}`, 'red');
-                // process.exit(1);
-              }
             }
           }
           return [result, seqForThis, timestamp];
@@ -439,6 +430,81 @@ class BackLog {
   }
 
   // Snapshot resets must stop on SQL errors instead of logging and continuing.
+  static preservedDatabaseName() {
+    return `${config.dbInitDB}__pre_snapshot`;
+  }
+
+  /**
+  * Moves the database a snapshot import is about to replace into a side schema,
+  * so an import that fails does not cost the data it was meant to replace.
+  *
+  * Only the first attempt moves anything. A side schema that already exists
+  * holds the data from before the first failed attempt, and a later attempt
+  * would otherwise overwrite it with that attempt's partial import, so it is
+  * left alone. A successful import drops it (dropPreservedDatabase).
+  *
+  * RENAME TABLE moves metadata, not rows, and moves every table in one atomic
+  * statement. MySQL refuses to move a table that has triggers to another schema;
+  * the triggers are definitions the snapshot recreates, so they are dropped
+  * first. Views cannot move across schemas and are not data, so they stay
+  * behind and go with the database.
+  */
+  static async preserveDatabaseBeforeSnapshot() {
+    const identifier = (value) => `\`${String(value).replace(/`/g, '``')}\``;
+    const select = async (sql, params) => {
+      const rows = await this.BLClient.execute(sql, params);
+      if (Array.isArray(rows) && rows[0] === null && rows[2]) throw rows[2];
+      if (!Array.isArray(rows)) throw new Error('Snapshot preservation query was not confirmed');
+      return rows;
+    };
+    const run = async (sql) => {
+      const result = await this.BLClient.query(sql);
+      if (Array.isArray(result) && result[0] === null && result[2]) throw result[2];
+      if (result == null) throw new Error('Snapshot preservation was not confirmed');
+    };
+    const live = config.dbInitDB;
+    const preserved = this.preservedDatabaseName();
+    if (preserved.length > 64) {
+      log.info(`Database name ${live} is too long to preserve before a snapshot import`);
+      return null;
+    }
+    const existing = await select('SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?', [preserved]);
+    if (existing.length) {
+      log.info(`${preserved} already holds the data from before an earlier failed import; keeping it`);
+      return null;
+    }
+    const tables = (await select(
+      "SELECT TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
+      [live],
+    )).map((row) => row.name);
+    if (!tables.length) return null;
+    const triggers = await select('SELECT TRIGGER_NAME AS name FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = ?', [live]);
+    // One connection runs these one at a time whichever way they are issued.
+    await Promise.all(triggers.map((trigger) => run(`DROP TRIGGER IF EXISTS ${identifier(live)}.${identifier(trigger.name)}`)));
+    await run(`CREATE DATABASE ${identifier(preserved)}`);
+    try {
+      await run(`RENAME TABLE ${tables.map((table) => `${identifier(live)}.${identifier(table)} TO ${identifier(preserved)}.${identifier(table)}`).join(', ')}`);
+    } catch (error) {
+      // Left in place, an empty side schema would make the next attempt believe
+      // the data was already preserved and drop it. The import stops here,
+      // before anything is dropped.
+      try { await run(`DROP DATABASE IF EXISTS ${identifier(preserved)}`); } catch (dropError) { log.error(dropError); }
+      throw error;
+    }
+    log.info(`Moved ${tables.length} tables from ${live} to ${preserved} before the snapshot import`);
+    return preserved;
+  }
+
+  /**
+  * Drops the side schema once a snapshot import has succeeded.
+  */
+  static async dropPreservedDatabase() {
+    const preserved = this.preservedDatabaseName();
+    if (preserved.length > 64) return;
+    const result = await this.BLClient.query(`DROP DATABASE IF EXISTS \`${preserved.replace(/`/g, '``')}\``);
+    if (Array.isArray(result) && result[0] === null && result[2]) throw result[2];
+  }
+
   static async resetForSnapshot() {
     if (!this.BLClient || !this.UserDBClient) throw new Error('Snapshot database clients are unavailable');
     const identifier = (value) => `\`${String(value).replace(/`/g, '``')}\``;
@@ -447,6 +513,7 @@ class BackLog {
       if (Array.isArray(result) && result[0] === null && result[2]) throw result[2];
       if (result == null) throw new Error('Snapshot reset was not confirmed');
     };
+    await this.preserveDatabaseBeforeSnapshot();
     await run(this.BLClient, `DROP DATABASE IF EXISTS ${identifier(config.dbInitDB)}`);
     await run(this.BLClient, `CREATE DATABASE ${identifier(config.dbInitDB)}`);
     await run(this.UserDBClient, `USE ${identifier(config.dbInitDB)}`);

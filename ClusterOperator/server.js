@@ -112,7 +112,7 @@ function quoteIdentifier(identifier) {
  */
 function fetchPeerStatus(ip, port) {
   return new Promise((resolve, reject) => {
-    const httpLib = config.ssl ? https : require('http');
+    const httpLib = config.ssl ? https : http;
     const options = {
       hostname: ip,
       port,
@@ -215,7 +215,11 @@ async function startUI() { // Make async to potentially await DB client init if 
     const logFilePath = `${fileParam}.txt`;
     fs.readFile(logFilePath, 'utf8', (err, content) => {
       if (err) {
-        if (err.code === 'ENOENT') return res.send({ lines: [], totalLines: 0, page, pageSize });
+        if (err.code === 'ENOENT') {
+          return res.send({
+            lines: [], totalLines: 0, page, pageSize,
+          });
+        }
         log.error(`Error reading log file: ${err.message}`);
         return res.status(500).send({ error: 'Failed to read log file.' });
       }
@@ -224,7 +228,9 @@ async function startUI() { // Make async to potentially await DB client init if 
       const endIdx = Math.max(0, totalLines - page * pageSize);
       const startIdx = Math.max(0, endIdx - pageSize);
       const lines = allLines.slice(startIdx, endIdx);
-      res.send({ lines, totalLines, page, pageSize });
+      res.send({
+        lines, totalLines, page, pageSize,
+      });
     });
   });
 
@@ -236,7 +242,7 @@ async function startUI() { // Make async to potentially await DB client init if 
       if (!fs.existsSync(statsFile)) return res.send([]);
       const since = parseInt(req.query.since, 10);
       const lines = fs.readFileSync(statsFile, 'utf8').split('\n').filter(Boolean);
-      let entries = [];
+      const entries = [];
       for (const line of lines) {
         try {
           const entry = JSON.parse(line);
@@ -335,7 +341,9 @@ async function startUI() { // Make async to potentially await DB client init if 
       const data = await fetchPeerStatus(ip, portNum);
       res.json(data);
     } catch (err) {
-      res.json({ status: `Error (${err.message})`, sequenceNumber: 'N/A', masterIP: 'N/A', backlogCount: 'N/A', bufferCount: 'N/A' });
+      res.json({
+        status: `Error (${err.message})`, sequenceNumber: 'N/A', masterIP: 'N/A', backlogCount: 'N/A', bufferCount: 'N/A',
+      });
     }
   });
 
@@ -497,7 +505,7 @@ async function startUI() { // Make async to potentially await DB client init if 
 
     log.info(`Downloading backup from URL: ${url} -> ${filename}`);
 
-    const httpModule = parsed.protocol === 'https:' ? require('https') : require('http');
+    const httpModule = parsed.protocol === 'https:' ? https : http;
     const MAX_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB safety cap
 
     const doDownload = (downloadUrl, redirects = 0) => {

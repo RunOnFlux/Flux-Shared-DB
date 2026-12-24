@@ -31,6 +31,10 @@ const IMPORT_RETRY_AWAITING_PRIMARY = 'IMPORT_RETRY_AWAITING_PRIMARY';
 const REPLICATED_IMPORT_IN_PROGRESS = 'REPLICATED_IMPORT_IN_PROGRESS';
 const SNAPSHOT_RETRY_DELAY = 2 * 60 * 1000;
 const MAX_SNAPSHOT_RETRY_DELAY = 30 * 60 * 1000;
+// Status checks to the master while catching up after a snapshot import: 5 tries,
+// 2 s, 4 s, 6 s and 8 s apart (20 s in all).
+const SNAPSHOT_STATUS_ATTEMPTS = 5;
+const SNAPSHOT_STATUS_RETRY_DELAY = 2000;
 const BEACON_SNAPSHOT_NAME = /^B_\d+$/;
 
 function nextSnapshotRetry(attempt) {
@@ -1069,8 +1073,15 @@ class Operator {
     }
     if (phase !== 'complete') throw new Error('Unknown snapshot restore phase');
     await this.clearImportFailure();
+    await this.dropPreservedDatabase();
     this.restoringSnapshot = null;
     this.status = 'OK';
+  }
+
+  // The data set aside before an import is only dropped once an import has
+  // replaced it. Failing to drop it costs disk space, not correctness.
+  static async dropPreservedDatabase() {
+    try { await BackLog.dropPreservedDatabase?.(); } catch (error) { log.error(error); }
   }
 
   static queueRestoreQuery(query, sequenceNumber, timestamp) {
@@ -1095,6 +1106,7 @@ class Operator {
     const fromBeacon = sequenceNumber !== undefined;
     if (fromBeacon && (replicate || !Number.isSafeInteger(sequenceNumber) || sequenceNumber <= 0)) throw new Error('Invalid snapshot sequence');
     this.restoreInProgress = true;
+    let foreignKeyChecksOff = null;
     try {
       // A restart during the import must honor the retry delay before rebuilding again.
       const importCode = retryInterrupted ? IMPORT_RETRY_IN_PROGRESS : (replicate ? REPLICATED_IMPORT_IN_PROGRESS : IMPORT_IN_PROGRESS);
@@ -1114,23 +1126,31 @@ class Operator {
       BackLog.executeLogs = false;
       // SQL errors must reject the import, never terminate before recording failure.
       BackLog.exitOnError = false;
-      const importer = new SqlImporter({
-        requireResult: true,
-        callback: async (sql) => {
-          if (fromBeacon) {
-            const [rows, , error] = await BackLog.UserDBClient.query(sql, true) || [];
-            if (error) throw error;
-            if (rows == null) throw new Error('Snapshot SQL was not confirmed');
-            return rows;
-          }
-          return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
-        },
-      });
+      const execute = async (sql) => {
+        if (fromBeacon) {
+          const [rows, , error] = await BackLog.UserDBClient.query(sql, true) || [];
+          if (error) throw error;
+          if (rows == null) throw new Error('Snapshot SQL was not confirmed');
+          return rows;
+        }
+        return replicate ? this.sendWriteQuery(sql, false, null, this.serverSocket) : this.pushToBacklog(sql, 0, false);
+      };
+      const importer = new SqlImporter({ requireResult: true, callback: execute });
       importer.onProgress(({ bytes_processed: processed, total_bytes: total }) => {
         BackLog.compressionTask = total ? Math.floor((processed / total) * 100) : 0;
       });
       importer.setEncoding('utf8');
+      // Dumps list tables alphabetically, so a table can reference one created
+      // later in the file. Checks are off for the import, through the same
+      // channel that runs its statements, and back on once it completes.
+      // After a failure only the local session is reset: a replicated restore
+      // must not send writes once it has failed.
+      await execute('SET FOREIGN_KEY_CHECKS=0');
+      if (fromBeacon) foreignKeyChecksOff = execute;
       await importer.import(`./dumps/${snapshot}.sql`);
+      foreignKeyChecksOff = null;
+      await execute('SET FOREIGN_KEY_CHECKS=1');
+      await this.dropPreservedDatabase();
       if (replicate) await this.notifyRestore('complete', snapshot);
       if (fromBeacon) {
         // The dump establishes a baseline. Only subsequent primary records belong in the backlog.
@@ -1143,6 +1163,9 @@ class Operator {
       this.status = replicate ? 'OK' : 'SYNC';
       BackLog.compressionTask = -1;
     } catch (error) {
+      if (foreignKeyChecksOff) {
+        try { await foreignKeyChecksOff('SET FOREIGN_KEY_CHECKS=1'); } catch (resetError) { log.error(resetError); }
+      }
       // Followers are already fenced before any database reset or imported SQL.
       if (replicate && this.restoringSnapshot) {
         try { await this.notifyRestore('failed', snapshot); } catch (notifyError) { log.error(notifyError); }
@@ -1815,7 +1838,19 @@ class Operator {
     const retry = this.snapshotRetry;
     const masterIP = this.masterNode;
     const verifyMaster = async () => {
-      const status = await fluxAPI.getStatus(masterIP, config.containerApiPort, 3000);
+      // A status check that gets no answer is retried while the master connection
+      // holds, so one dropped request does not discard a completed import. A status
+      // that rules out continuing still ends the recovery at once.
+      let status = null;
+      for (let attempt = 1; attempt <= SNAPSHOT_STATUS_ATTEMPTS; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        status = await fluxAPI.getStatus(masterIP, config.containerApiPort, 3000);
+        if (status || attempt === SNAPSHOT_STATUS_ATTEMPTS) break;
+        if (this.masterWSConn !== conn || !conn.connected || retry.invalidated) break;
+        log.info(`Master ${masterIP} did not answer a snapshot recovery status check (attempt ${attempt}/${SNAPSHOT_STATUS_ATTEMPTS}), retrying`);
+        // eslint-disable-next-line no-await-in-loop
+        await timer.setTimeout(SNAPSHOT_STATUS_RETRY_DELAY * attempt);
+      }
       if (!Operator.canReplaySnapshot(status, masterIP, BackLog.sequenceNumber)) throw new Error('Master cannot continue snapshot recovery');
       retry.latest = Math.max(retry.latest, status.sequenceNumber);
     };

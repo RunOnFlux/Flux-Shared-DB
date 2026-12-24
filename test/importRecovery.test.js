@@ -153,9 +153,16 @@ test('failed snapshot cannot serve clients, elect a primary or be replayed indef
 
 function snapshotFixture(failure = null, overrides) {
   const calls = {
-    imports: 0, clears: 0, checkpoints: [], resumed: 0, available: true,
+    imports: 0, clears: 0, checkpoints: [], resumed: 0, available: true, session: [], preservedDrops: 0, statements: [],
   };
   const backlog = {
+    UserDBClient: {
+      query: async (sql) => {
+        calls.session.push(sql);
+        return [{ affectedRows: 0 }, [], null];
+      },
+    },
+    dropPreservedDatabase: async () => { calls.preservedDrops += 1; },
     pushKey: async () => {},
     sequenceNumber: 500,
     readBeaconFile: async () => ({ backupFilename: 'B_1', seqNo: 100, BackupFilesize: 2000 }),
@@ -170,6 +177,8 @@ function snapshotFixture(failure = null, overrides) {
   };
   let operator;
   class SnapshotImporter {
+    constructor(settings) { this.callback = settings.callback; }
+
     onProgress() {}
 
     setEncoding() {}
@@ -178,6 +187,7 @@ function snapshotFixture(failure = null, overrides) {
 
     async import() {
       calls.imports += 1;
+      for (const sql of calls.statements) await this.callback(sql);
       if (failure) throw failure;
       if (!overrides) operator.syncLocalDB = async () => { calls.resumed += 1; };
     }
@@ -216,6 +226,24 @@ test('recovery forces a full snapshot import even if partial progress appears ah
   assert.equal(calls.resumed, 1);
   assert.equal(operator.snapshotRecoveryRequired, true);
   assert.equal(backlog.exitOnError, false);
+});
+
+test('a beacon import runs with foreign key checks off on the importing session and drops the preserved data', async () => {
+  const { operator, calls } = snapshotFixture();
+  calls.statements = ['CREATE TABLE `child` (id INT, FOREIGN KEY (id) REFERENCES `parent` (id))', 'CREATE TABLE `parent` (id INT PRIMARY KEY)'];
+  await operator.syncLocalDB();
+  assert.equal(calls.imports, 1);
+  assert.deepEqual(calls.session, ['SET FOREIGN_KEY_CHECKS=0', ...calls.statements, 'SET FOREIGN_KEY_CHECKS=1']);
+  assert.equal(calls.preservedDrops, 1);
+});
+
+test('a failed beacon import turns foreign key checks back on and keeps the preserved data', async () => {
+  const { operator, calls } = snapshotFixture({ code: 'ER_FK_CANNOT_OPEN_PARENT' });
+  calls.statements = ['CREATE TABLE `a` (id INT)'];
+  await operator.syncLocalDB();
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.deepEqual(calls.session, ['SET FOREIGN_KEY_CHECKS=0', 'CREATE TABLE `a` (id INT)', 'SET FOREIGN_KEY_CHECKS=1']);
+  assert.equal(calls.preservedDrops, 0);
 });
 
 test('a saved restore failure blocks primary election after process restart', async () => {
@@ -406,6 +434,62 @@ test('retries an interrupted snapshot and keeps the replica fenced through backl
   assert.equal(operator.status, 'OK');
   assert.equal(operator.getMaster(), ip);
   assert.equal(backlog.sequenceNumber, 102);
+});
+
+async function awaitingCatchUp() {
+  const fixture = interruptedImportFixture();
+  const { operator, state } = fixture;
+  const { primary } = state;
+  state.primary = null;
+  await operator.findMaster();
+  state.primary = primary;
+  operator.initMasterConnection = () => { operator.masterWSConn = { connected: true }; };
+  await operator.doHealthCheck();
+  assert.equal(operator.masterNode, fixture.ip);
+  let checks = 0;
+  const answerAfter = (missed, answer = primary) => Object.defineProperty(state, 'primary', {
+    configurable: true,
+    get: () => { checks += 1; return checks > missed ? answer : null; },
+  });
+  return {
+    ...fixture, primary, answerAfter, checks: () => checks,
+  };
+}
+
+test('catch-up after a snapshot import retries a master status check that gets no answer', async () => {
+  const {
+    operator, backlog, state, ip, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(2);
+  await operator.syncLocalDB();
+  assert.equal(checks(), 4);
+  assert.equal(operator.status, 'OK');
+  assert.equal(operator.getMaster(), ip);
+  assert.equal(backlog.sequenceNumber, 102);
+  assert.equal(state.marker, null);
+});
+
+test('catch-up after a snapshot import still fails when the master never answers', async () => {
+  const {
+    operator, backlog, state, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(Infinity);
+  await operator.syncLocalDB();
+  assert.equal(checks(), 5);
+  assert.equal(operator.status, 'IMPORT_FAILED');
+  assert.equal(operator.getMaster(), null);
+  assert.equal(backlog.sequenceNumber, 100);
+  assert.ok(!state.events.some((event) => event.startsWith('apply')));
+});
+
+test('catch-up after a snapshot import stops at once when the master answers that it cannot continue', async () => {
+  const {
+    operator, primary, answerAfter, checks,
+  } = await awaitingCatchUp();
+  answerAfter(0, { ...primary, firstSequenceNumber: 102 });
+  await operator.syncLocalDB();
+  assert.equal(checks(), 1);
+  assert.equal(operator.status, 'IMPORT_FAILED');
 });
 
 test('waits for a complete snapshot and an unambiguous primary that retains the required backlog', async () => {
@@ -653,7 +737,10 @@ test('a failed replicated restore fences every replica and preserves the failure
   await assert.rejects(master.operator.restoreSnapshot('fixture', { replicate: true }), { code: 'ER_NO_SUCH_TABLE' });
   assert.equal(master.operator.status, 'IMPORT_FAILED');
   assert.equal(follower.operator.status, 'IMPORT_FAILED');
-  assert.equal(follower.state.applied.length, 2);
+  // Checks go off through replication first; a failed restore sends no further writes.
+  assert.equal(follower.state.applied.length, 3);
+  assert.equal(follower.state.applied[0], 'SET FOREIGN_KEY_CHECKS=0');
+  assert.ok(!follower.state.applied.includes('SET FOREIGN_KEY_CHECKS=1'));
   assert.deepEqual(events, ['begin', 'reset', 'failed']);
   assert.equal(JSON.parse(follower.state.marker).snapshot, 'fixture');
   assert.equal(master.operator.restoreInProgress, false);
@@ -667,7 +754,9 @@ test('a successful replicated restore drains follower queries before clearing du
   assert.equal(follower.operator.status, 'OK');
   assert.equal(master.state.marker, null);
   assert.equal(follower.state.marker, null);
-  assert.equal(follower.state.applied.length, 2);
+  assert.equal(follower.state.applied.length, 4);
+  assert.equal(follower.state.applied[0], 'SET FOREIGN_KEY_CHECKS=0');
+  assert.equal(follower.state.applied[3], 'SET FOREIGN_KEY_CHECKS=1');
 });
 
 test('failed fencing acknowledgements abort before resetting or importing any database', async (t) => {
@@ -711,8 +800,70 @@ test('snapshot reset stops immediately when the database returns an error tuple'
   const { backlog } = backlogFixture([]);
   const statements = [];
   backlog.BLClient.query = async (sql) => { statements.push(sql); return [null, null, { code: 'ER_DBACCESS_DENIED_ERROR' }]; };
+  backlog.BLClient.execute = backlog.BLClient.query;
   await assert.rejects(backlog.resetForSnapshot(), { code: 'ER_DBACCESS_DENIED_ERROR' });
   assert.equal(statements.length, 1);
+});
+
+function preservationFixture({
+  preservedExists = false, tables = ['wp_posts', 'wp_users'], triggers = [], renameError = null,
+} = {}) {
+  const statements = [];
+  const log = Object.fromEntries(['info', 'warn', 'error'].map((level) => [level, () => {}]));
+  const backlog = load('ClusterOperator/Backlog.js', {
+    './config': { dbType: 'mysql', dbBacklogCollection: 'backlog', dbInitDB: 'wp' },
+    './DBClient': {},
+    './Security': {},
+    '../lib/ConnectionPool': {},
+    '../lib/log': log,
+  });
+  backlog.BLClient = {
+    execute: async (sql) => {
+      if (sql.includes('SCHEMATA')) return preservedExists ? [{ SCHEMA_NAME: 'wp__pre_snapshot' }] : [];
+      if (sql.includes('TRIGGERS')) return triggers.map((name) => ({ name }));
+      return tables.map((name) => ({ name }));
+    },
+    query: async (sql) => {
+      statements.push(sql);
+      if (renameError && sql.startsWith('RENAME TABLE')) return [null, null, renameError];
+      return [{ affectedRows: 0 }, [], null];
+    },
+  };
+  backlog.UserDBClient = { query: async (sql) => { statements.push(sql); return [{ affectedRows: 0 }, [], null]; } };
+  return { backlog, statements };
+}
+
+test('a snapshot reset moves the live tables aside before dropping the database', async () => {
+  const { backlog, statements } = preservationFixture({ triggers: ['wp_posts_audit'] });
+  await backlog.resetForSnapshot();
+  assert.deepEqual(statements.slice(0, 6), [
+    'DROP TRIGGER IF EXISTS `wp`.`wp_posts_audit`',
+    'CREATE DATABASE `wp__pre_snapshot`',
+    'RENAME TABLE `wp`.`wp_posts` TO `wp__pre_snapshot`.`wp_posts`, `wp`.`wp_users` TO `wp__pre_snapshot`.`wp_users`',
+    'DROP DATABASE IF EXISTS `wp`',
+    'CREATE DATABASE `wp`',
+    'USE `wp`',
+  ]);
+});
+
+test('a retried snapshot reset keeps the data preserved before the first failed attempt', async () => {
+  const { backlog, statements } = preservationFixture({ preservedExists: true });
+  await backlog.resetForSnapshot();
+  assert.ok(!statements.some((sql) => sql.startsWith('RENAME TABLE') || sql.includes('wp__pre_snapshot')));
+  assert.equal(statements[0], 'DROP DATABASE IF EXISTS `wp`');
+});
+
+test('an empty database is not preserved', async () => {
+  const { backlog, statements } = preservationFixture({ tables: [] });
+  await backlog.resetForSnapshot();
+  assert.equal(statements[0], 'DROP DATABASE IF EXISTS `wp`');
+});
+
+test('a failed move removes the empty side schema and stops before dropping anything', async () => {
+  const { backlog, statements } = preservationFixture({ renameError: { code: 'ER_TRG_IN_WRONG_SCHEMA' } });
+  await assert.rejects(backlog.resetForSnapshot(), { code: 'ER_TRG_IN_WRONG_SCHEMA' });
+  assert.deepEqual(statements.slice(-1), ['DROP DATABASE IF EXISTS `wp__pre_snapshot`']);
+  assert.ok(!statements.includes('DROP DATABASE IF EXISTS `wp`'));
 });
 
 test('a follower with a sequence gap cannot acknowledge a completed restore', async () => {
